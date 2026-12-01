@@ -1,11 +1,12 @@
 // @vitest-environment node
 import { randomUUID } from 'node:crypto';
-import { appendFile, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { appendFile, mkdtemp, rm, truncate, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, expect, test } from 'vitest';
 
 import { createClaudeBackgroundTasks } from './index.js';
+import { CHUNK_BYTES, MAX_RECORD_BYTES } from './constants.js';
 
 let directory: string;
 beforeEach(async () => {
@@ -81,19 +82,31 @@ test('counts the tasks a transcript starts and ends as it grows, reading only wh
   const path = join(directory, `${nativeId}.jsonl`);
   await writeFile(path, message('working') + started('bone0001') + started('btwo0002'));
   const first = budget();
-  expect(await tasks.update(nativeId, directory, STARTED_AT, first)).toBe(2);
+  expect(await tasks.update(nativeId, directory, STARTED_AT, first)).toStrictEqual({
+    count: 2,
+    isComplete: true,
+  });
   const firstRead = BUDGET - first.remaining;
   // a line still being written counts once it ends
   const ending = notified('bone0001');
   await appendFile(path, ending.slice(0, 20));
-  expect(await tasks.update(nativeId, directory, STARTED_AT, budget())).toBe(2);
+  expect(await tasks.update(nativeId, directory, STARTED_AT, budget())).toStrictEqual({
+    count: 2,
+    isComplete: false,
+  });
   await appendFile(path, ending.slice(20));
   const second = budget();
-  expect(await tasks.update(nativeId, directory, STARTED_AT, second)).toBe(1);
+  expect(await tasks.update(nativeId, directory, STARTED_AT, second)).toStrictEqual({
+    count: 1,
+    isComplete: true,
+  });
   // the second read starts at the partial line, not at the transcript's start
   expect(BUDGET - second.remaining).toBeLessThan(firstRead);
   await appendFile(path, notified('btwo0002'));
-  expect(await tasks.update(nativeId, directory, STARTED_AT, budget())).toBe(0);
+  expect(await tasks.update(nativeId, directory, STARTED_AT, budget())).toStrictEqual({
+    count: 0,
+    isComplete: true,
+  });
 });
 
 test('a stop ends its task when its result follows the call or comes before it, and a failed stop does not', async () => {
@@ -113,7 +126,10 @@ test('a stop ends its task when its result follows the call or comes before it, 
       stopCall('toolu_c', 'bthird03') +
       stopResult('toolu_c', true),
   );
-  expect(await tasks.update(nativeId, directory, STARTED_AT, budget())).toBe(1);
+  expect(await tasks.update(nativeId, directory, STARTED_AT, budget())).toStrictEqual({
+    count: 1,
+    isComplete: true,
+  });
 });
 
 test('a replaced, shortened or restarted transcript is read again from its start', async () => {
@@ -121,32 +137,60 @@ test('a replaced, shortened or restarted transcript is read again from its start
   const nativeId = randomUUID();
   const path = join(directory, `${nativeId}.jsonl`);
   await writeFile(path, started('bone0001') + started('btwo0002'));
-  expect(await tasks.update(nativeId, directory, STARTED_AT, budget())).toBe(2);
+  expect(await tasks.update(nativeId, directory, STARTED_AT, budget())).toStrictEqual({
+    count: 2,
+    isComplete: true,
+  });
   // a shorter file under the same name holds only what it says now
   await writeFile(path, started('bnew0001'));
-  expect(await tasks.update(nativeId, directory, STARTED_AT, budget())).toBe(1);
+  expect(await tasks.update(nativeId, directory, STARTED_AT, budget())).toStrictEqual({
+    count: 1,
+    isComplete: true,
+  });
   await rm(path);
   await writeFile(path, started('bnew0001') + started('bnew0002') + started('bnew0003'));
-  expect(await tasks.update(nativeId, directory, STARTED_AT, budget())).toBe(3);
+  expect(await tasks.update(nativeId, directory, STARTED_AT, budget(0))).toStrictEqual({
+    count: 0,
+    isComplete: false,
+  });
+  expect(await tasks.update(nativeId, directory, STARTED_AT, budget())).toStrictEqual({
+    count: 3,
+    isComplete: true,
+  });
   // a new Claude process for the session leaves the earlier process's tasks out
-  expect(await tasks.update(nativeId, directory, STARTED_AT + 3_600_000, budget())).toBe(0);
+  expect(await tasks.update(nativeId, directory, STARTED_AT + 3_600_000, budget())).toStrictEqual({
+    count: 0,
+    isComplete: true,
+  });
 });
 
-test('a read the budget stops short of the end reports 0 until a later read finishes it', async () => {
+test('a read the budget stops short of the end reports incomplete evidence until a later read finishes it', async () => {
   const tasks = createClaudeBackgroundTasks();
   const nativeId = randomUUID();
   const path = join(directory, `${nativeId}.jsonl`);
   // a long message first, so the start sits past the first budget
   await writeFile(path, message('x'.repeat(200_000)) + started('blate001'));
   const shared = budget(131_072);
-  expect(await tasks.update(nativeId, directory, STARTED_AT, shared)).toBe(0);
+  expect(await tasks.update(nativeId, directory, STARTED_AT, shared)).toStrictEqual({
+    count: 0,
+    isComplete: false,
+  });
   expect(shared.remaining).toBe(0);
   // another session sharing the spent budget reads nothing
   const other = randomUUID();
   await writeFile(join(directory, `${other}.jsonl`), started('bother01'));
-  expect(await tasks.update(other, directory, STARTED_AT, shared)).toBe(0);
-  expect(await tasks.update(nativeId, directory, STARTED_AT, budget())).toBe(1);
-  expect(await tasks.update(other, directory, STARTED_AT, budget())).toBe(1);
+  expect(await tasks.update(other, directory, STARTED_AT, shared)).toStrictEqual({
+    count: 0,
+    isComplete: false,
+  });
+  expect(await tasks.update(nativeId, directory, STARTED_AT, budget())).toStrictEqual({
+    count: 1,
+    isComplete: true,
+  });
+  expect(await tasks.update(other, directory, STARTED_AT, budget())).toStrictEqual({
+    count: 1,
+    isComplete: true,
+  });
 });
 
 test('two updates of one session run one after the other and agree', async () => {
@@ -162,7 +206,34 @@ test('two updates of one session run one after the other and agree', async () =>
     tasks.update(nativeId, directory, STARTED_AT, budget()),
     tasks.update(nativeId, directory, STARTED_AT, budget()),
   ]);
-  expect(counts).toStrictEqual([40, 40]);
+  expect(counts).toStrictEqual([
+    { count: 40, isComplete: true },
+    { count: 40, isComplete: true },
+  ]);
+});
+
+test('resumes after a spent budget in the middle of an oversized record', async () => {
+  const tasks = createClaudeBackgroundTasks();
+  const nativeId = randomUUID();
+  const path = join(directory, `${nativeId}.jsonl`);
+  await writeFile(path, '');
+  await truncate(path, MAX_RECORD_BYTES + 4 * CHUNK_BYTES);
+  await appendFile(path, '\n' + started('bafter01'));
+  const first = budget(MAX_RECORD_BYTES + CHUNK_BYTES);
+  expect(await tasks.update(nativeId, directory, STARTED_AT, first)).toStrictEqual({
+    count: 0,
+    isComplete: false,
+  });
+  expect(first.remaining).toBe(0);
+  const next = budget(4 * CHUNK_BYTES);
+  expect(await tasks.update(nativeId, directory, STARTED_AT, next)).toStrictEqual({
+    count: 1,
+    isComplete: true,
+  });
+  expect(next.remaining).toBeGreaterThan(0);
+  const exhausted = budget(1);
+  await tasks.update(nativeId, directory, STARTED_AT, exhausted);
+  expect(exhausted.remaining).toBe(1);
 });
 
 test('at most 256 tasks are tracked per session', async () => {
@@ -174,20 +245,35 @@ test('at most 256 tasks are tracked per session', async () => {
       started(`btask${String(index).padStart(3, '0')}`),
     ).join(''),
   );
-  expect(await tasks.update(nativeId, directory, STARTED_AT, budget())).toBe(256);
+  expect(await tasks.update(nativeId, directory, STARTED_AT, budget())).toStrictEqual({
+    count: 256,
+    isComplete: true,
+  });
 });
 
-test('a missing or unreadable transcript counts 0, and a forgotten session is read again', async () => {
+test('a missing or unreadable transcript is incomplete, and a forgotten session is read again', async () => {
   const tasks = createClaudeBackgroundTasks();
   const nativeId = randomUUID();
-  expect(await tasks.update(nativeId, directory, STARTED_AT, budget())).toBe(0);
+  expect(await tasks.update(nativeId, directory, STARTED_AT, budget())).toStrictEqual({
+    count: 0,
+    isComplete: false,
+  });
   // a session ID that isn't a UUID never becomes a path
-  expect(await tasks.update('../outside', directory, STARTED_AT, budget())).toBe(0);
+  expect(await tasks.update('../outside', directory, STARTED_AT, budget())).toStrictEqual({
+    count: 0,
+    isComplete: false,
+  });
   const path = join(directory, `${nativeId}.jsonl`);
   await writeFile(path, started('bone0001') + '{not json\n');
-  expect(await tasks.update(nativeId, directory, STARTED_AT, budget())).toBe(1);
+  expect(await tasks.update(nativeId, directory, STARTED_AT, budget())).toStrictEqual({
+    count: 1,
+    isComplete: true,
+  });
   tasks.forget(nativeId);
   const again = budget();
-  expect(await tasks.update(nativeId, directory, STARTED_AT, again)).toBe(1);
+  expect(await tasks.update(nativeId, directory, STARTED_AT, again)).toStrictEqual({
+    count: 1,
+    isComplete: true,
+  });
   expect(again.remaining).toBeLessThan(BUDGET);
 });

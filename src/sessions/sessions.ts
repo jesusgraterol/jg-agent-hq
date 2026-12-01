@@ -92,9 +92,6 @@ export const readNativeHistory = async (
     )
       throw HQ_ERRORS.create('targetForbidden', { data: { kind: 'access-denied' } });
     response.result.workspaceRoot = workspaceRoot;
-    // one session's read counts its background commands from what its transcript holds now
-    if (command.provider === 'claude')
-      await claude.refreshBackgroundCommands(response.result.nativeId);
     await joinRecords(projection, claude, command.provider, [response.result]);
   }
   const items =
@@ -211,9 +208,9 @@ const toActiveSummary = async (
 };
 
 /**
- * Reads every running and waiting session, managed and observed, and every idle one that runs
- * background commands, newest state change first, each as the summary `threads` returns, without
- * a native read. An observed Claude session's workspace is the `cwd` the latest
+ * Reads running and waiting sessions, plus idle sessions with background work or incomplete
+ * external Claude activity, newest state change first. The summaries need no native read.
+ * An observed Claude session's workspace is the `cwd` the latest
  * `claude agents --json` run reported, and an observed Codex session's comes from its record.
  * @returns At most 128 summaries and whether more sessions are active.
  * @throws

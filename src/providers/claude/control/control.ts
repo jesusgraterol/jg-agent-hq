@@ -67,6 +67,26 @@ const toFileBlocks = (files: IProviderInputFile[], isSteer = false) =>
 const IDLE_STOP_SECONDS = 3_600;
 const INPUT_ACKNOWLEDGEMENT_TIMEOUT_MS = 300_000;
 
+/** Captures this process generation for the shared native inventory. */
+const snapshotControl = (session: IClaudeSession): IControlSnapshot | null => {
+  const connection = session.connection;
+  if (
+    !connection?.isAvailable ||
+    connection.pid === undefined ||
+    !session.monitor ||
+    session.isClosing ||
+    session.parked
+  )
+    return null;
+  return {
+    nativeId: session.id,
+    workspaceRoot: session.workspaceRoot,
+    scope: session.scope,
+    pid: connection.pid,
+    revision: session.monitor.revision,
+  };
+};
+
 /**
  * Owns one persistent native CLI per explicitly controlled Claude session.
  * @returns Controls whose processes outlive client connections and stop at runtime shutdown.
@@ -886,28 +906,18 @@ export const createClaudeControl = (additionalDirectories: string[] = []) => {
         quarantineSession(session, source.scope, cause)
       );
     },
+    /** @returns Whether this known controller can establish its current background activity. */
+    hasBackgroundEvidence(nativeId: string): boolean | undefined {
+      const session = sessions.get(nativeId);
+      if (!session || (session.parked && !session.connection)) return;
+      return !session.isQuarantined && snapshotControl(session) !== null;
+    },
     /** @returns Live owned handles and activity revisions captured before the shared native poll. */
     snapshotControls(): IControlSnapshot[] {
-      const snapshots: IControlSnapshot[] = [];
-      for (const session of sessions.values()) {
-        const connection = session.connection;
-        if (
-          !connection?.isAvailable ||
-          connection.pid === undefined ||
-          !session.monitor ||
-          session.isClosing ||
-          session.parked
-        )
-          continue;
-        snapshots.push({
-          nativeId: session.id,
-          workspaceRoot: session.workspaceRoot,
-          scope: session.scope,
-          pid: connection.pid,
-          revision: session.monitor.revision,
-        });
-      }
-      return snapshots;
+      return [...sessions.values()].flatMap((session) => {
+        const snapshot = snapshotControl(session);
+        return snapshot ? [snapshot] : [];
+      });
     },
     /** Applies only exact owned inventory identities; missing or changed evidence clears idle proof. */
     observeControls(

@@ -2,7 +2,7 @@
 export const CHUNK_BYTES = 65_536;
 export const MAX_RECORD_BYTES = 33_554_432;
 
-// the bytes one poll reads across every listed transcript, and one session read on its own
+// the bytes one observation pass shares across every listed transcript
 export const READ_BUDGET_BYTES = 67_108_864;
 
 /*

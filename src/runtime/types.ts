@@ -88,6 +88,16 @@ export type IAgentHq = {
    */
   readBrowserAction(id: string, operatorId: string): Promise<IBrowserReceipt | null>;
   /**
+   * Reconciles an operator's exact browser and native receipt metadata without loading bodies.
+   * @returns The receipt with native queued input and result set to null, or null for an unknown
+   * or differently owned ID.
+   * @throws
+   * - JG_AGENT_HQ_REQUEST_INVALID: The HQ request is invalid
+   * - JG_AGENT_HQ_ACTION_CONFLICT: The HQ action conflicts with its recorded state
+   * - JG_AGENT_HQ_STORE_FAILED: The HQ store failed
+   */
+  readBrowserActionStatus(id: string, operatorId: string): Promise<IBrowserReceipt | null>;
+  /**
    * Captures the running runtime, host tables and private key while agents keep working, under
    * the state root's snapshot lock, into an absent destination under an existing canonical
    * parent. Host connections must not write host tables until it resolves.

@@ -1,6 +1,6 @@
 // @vitest-environment node
 import { randomUUID } from 'node:crypto';
-import { appendFile, mkdir, readFile, stat, writeFile } from 'node:fs/promises';
+import { appendFile, mkdir, readFile, rename, truncate, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { ISessionTransition } from 'jg-agent-hq/contracts';
 import { expect, test, vi } from 'vitest';
@@ -103,7 +103,7 @@ const backgroundStart = (
 });
 const lines = (...records: object[]) =>
   records.map((entry) => `${JSON.stringify(entry)}\n`).join('');
-// each active session's ID, state and background commands; unlike a `thread` read, it reads no transcript
+// each active session's ID, state and background commands
 const activeCounts = async (fixture: IClaudeFixture) => {
   const response = await fixture.runtime.request({ kind: 'active-sessions' });
   if (response.kind !== 'active-sessions') throw new Error('Missing active sessions');
@@ -610,7 +610,7 @@ test(
           response.result.data.map((thread) => [thread.nativeId, thread.backgroundCommands]),
         );
       };
-      const readCount = async (nativeId: string) => {
+      const readBackground = async (nativeId: string) => {
         const response = await fixture.runtime.request({
           kind: 'thread',
           provider: 'claude',
@@ -618,7 +618,7 @@ test(
           nativeId,
         });
         if (response.kind !== 'thread') throw new Error('Missing Claude session');
-        return response.result.backgroundCommands;
+        return [response.result.backgroundCommands, response.result.backgroundCommandsIncomplete];
       };
       await report(fixture, { agents: [agent(working), agent(quiet)] });
       // the poll that recorded the idle states had already counted, so no later poll is needed
@@ -629,82 +629,111 @@ test(
           [quiet, 0],
         ]),
       );
-      // a start the transcript gains after the poll counts in a read of that session at once
+      // foreground reads keep the published observation even when the indexed history has changed
+      const beforeRead = await runs(fixture);
       await appendFile(
         fixture.transcript(quiet),
         lines(started(quiet, quietPrompt.uuid, 'blater01', '2026-10-19T11:40:00.000Z')),
       );
-      expect(await readCount(quiet)).toBe(1);
+      expect(await readBackground(quiet)).toStrictEqual([0, undefined]);
+      expect(await readBackground(quiet)).toStrictEqual([0, undefined]);
+      expect(await runs(fixture)).toBe(beforeRead);
       // a session the next run doesn't list is forgotten
       await report(fixture, { agents: [agent(quiet)] });
       expect(await active()).toStrictEqual([[quiet, 'idle', 1]]);
+      expect(await readBackground(quiet)).toStrictEqual([1, undefined]);
       expect((await listedCounts()).get(working)).toBe(0);
+      await report(fixture, { malformed: true });
+      expect(await readBackground(quiet)).toStrictEqual([1, true]);
+      // an earlier start remains informational if a replacement process has no start time
+      await report(fixture, { agents: [{ ...agent(quiet), pid: 3, startedAt: undefined }] });
+      expect(await readBackground(quiet)).toStrictEqual([1, true]);
+      await report(fixture, {
+        agents: [{ ...agent(quiet), pid: 3, startedAt: Date.parse('2026-10-19T12:00:00.000Z') }],
+      });
+      expect(await readBackground(quiet)).toStrictEqual([0, undefined]);
+      expect(await active()).toStrictEqual([]);
     });
   },
 );
 
 test(
-  'one poll shares its 67,108,864-byte read budget across the listed sessions, and a session it cut short reports 0 until a later poll finishes it',
-  // two separately released observer polls over 64 MiB of transcripts
+  'each listed session starts catching up while other transcripts keep the shared byte budget busy',
+  // separately released observer polls over sparse transcripts above the shared budget
   { timeout: 40_000 },
   async () => {
     await withPollingRuntime(async (fixture) => {
       await live(fixture);
-      const [large, cut] = [randomUUID(), randomUUID()];
+      await expect.poll(() => countHeldDelays(5)).toBe(1);
+      const ids = Array.from({ length: 3 }, () => randomUUID()).sort();
       const startedAt = Date.parse('2026-10-19T11:00:00.000Z');
-      const at = '2026-10-19T11:30:00.000Z';
-      // one transcript line of exactly `bytes` bytes: a long answer, which holds no task record
-      const answer = (sessionId: string, parentUuid: string, bytes: number) => {
-        const make = (text: string) =>
-          lines(
-            claudeRecord(fixture.workspaceRoot, sessionId, {
-              type: 'assistant',
-              parentUuid,
-              text,
-              timestamp: at,
-            }),
-          );
-        return make('a'.repeat(bytes - make('').length));
-      };
-      // the first listed transcript leaves 1,048,576 bytes of the budget, in answers under 32 MiB
-      const largePrompt = claudeRecord(fixture.workspaceRoot, large, { timestamp: at });
-      const largeHead = lines(
-        largePrompt,
-        backgroundStart(fixture.workspaceRoot, large, largePrompt.uuid, 'blarge01', at),
-      );
-      const rest = 67_108_864 - 1_048_576 - Buffer.byteLength(largeHead);
-      const half = Math.floor(rest / 2);
-      await writeFile(fixture.transcript(large), largeHead);
-      await appendFile(fixture.transcript(large), answer(large, largePrompt.uuid, half));
-      await appendFile(fixture.transcript(large), answer(large, largePrompt.uuid, rest - half));
-      expect((await stat(fixture.transcript(large))).size).toBe(67_108_864 - 1_048_576);
-      // the second holds 2,097,152 bytes before its start record, more than the first left
-      const cutPrompt = claudeRecord(fixture.workspaceRoot, cut, { timestamp: at });
-      await writeFile(
-        fixture.transcript(cut),
-        lines(cutPrompt) +
-          answer(cut, cutPrompt.uuid, 2_097_152) +
-          lines(backgroundStart(fixture.workspaceRoot, cut, cutPrompt.uuid, 'bcut0001', at)),
-      );
-      const agent = (sessionId: string, pid: number) => ({
-        pid,
+      const timestamp = '2026-10-19T11:30:00.000Z';
+      for (const [index, id] of ids.entries()) {
+        const prompt = claudeRecord(fixture.workspaceRoot, id, { timestamp });
+        await writeFile(fixture.transcript(id), lines(prompt));
+        // leave a sparse oversized line with a real task record after the first-pass budget
+        const size = (index === 0 ? 5 : 1) * 64 * 1024 * 1024 + 1024;
+        await truncate(fixture.transcript(id), size);
+        await appendFile(
+          fixture.transcript(id),
+          '\n' +
+            (index === 0
+              ? ''
+              : lines(
+                  backgroundStart(
+                    fixture.workspaceRoot,
+                    id,
+                    prompt.uuid,
+                    `btask00${index}`,
+                    timestamp,
+                  ),
+                )),
+        );
+      }
+      const agents = ids.map((sessionId, index) => ({
+        pid: index + 1,
         cwd: fixture.workspaceRoot,
         kind: 'interactive',
         sessionId,
         status: 'idle',
         startedAt,
-      });
-      // a poll reads the transcripts in listing order, so the second one's read is cut short
-      const listing = { agents: [agent(large, 1), agent(cut, 2)] };
-      await report(fixture, listing);
-      expect(await activeCounts(fixture)).toStrictEqual([[large, 'idle', 1]]);
-      // the next poll finds nothing new in the first and reads the rest of the second
-      await report(fixture, listing);
-      expect((await activeCounts(fixture)).sort(byNativeId)).toStrictEqual(
-        [
-          [large, 'idle', 1],
-          [cut, 'idle', 1],
-        ].sort(byNativeId),
+      }));
+      const observations = async () => {
+        const response = await fixture.runtime.request({ kind: 'active-sessions' });
+        if (response.kind !== 'active-sessions') throw new Error('Missing active sessions');
+        return new Map(
+          response.result.data.map((thread) => [
+            thread.nativeId,
+            [thread.backgroundCommands, thread.backgroundCommandsIncomplete],
+          ]),
+        );
+      };
+      await report(fixture, { agents });
+      expect(await observations()).toStrictEqual(new Map(ids.map((id) => [id, [0, true]])));
+      // reordering the listing must not keep putting the largest transcript first
+      for (const firstIndex of [1, 2, 0, 1]) {
+        const reordered = agents.slice(1);
+        reordered.splice(firstIndex, 0, agents[0]!);
+        await report(fixture, { agents: reordered });
+      }
+      // both smaller transcripts settle while the first is still larger than its share so far
+      expect(await observations()).toStrictEqual(
+        new Map<string, readonly [number, true | undefined]>([
+          [ids[0]!, [0, true]],
+          ...ids.slice(1).map((id) => [id, [1, undefined]] as const),
+        ]),
+      );
+      // a replacement transcript establishes zero and drops this idle session from the active list
+      const first = ids[0]!;
+      const replacement = join(fixture.root, 'replacement.jsonl');
+      await writeFile(
+        replacement,
+        lines(claudeRecord(fixture.workspaceRoot, first, { timestamp })),
+      );
+      await rename(replacement, fixture.transcript(first));
+      await report(fixture, { agents });
+      expect(await observations()).toStrictEqual(
+        new Map(ids.slice(1).map((id) => [id, [1, undefined]])),
       );
     });
   },

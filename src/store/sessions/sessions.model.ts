@@ -165,7 +165,7 @@ export class SessionsModel {
    * Reads running and waiting sessions, managed and observed, newest state change first, with the
    * included sessions that are idle.
    * @param limit The most records to return.
-   * @param includedKeys The sessions that run background commands, which count as active while idle.
+   * @param includedKeys Sessions with background work or incomplete external activity to include while idle.
    * @returns At most `limit` records and whether more sessions are active.
    */
   public active(
