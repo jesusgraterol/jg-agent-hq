@@ -1,1 +1,1 @@
-../../coding-instructions/src/AGENTS.md
+../coding-instructions/src/AGENTS.md
