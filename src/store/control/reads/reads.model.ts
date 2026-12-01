@@ -46,6 +46,11 @@ export class ControlReads extends ControlModel {
     return this._receipt(id);
   }
 
+  /** Returns the selected receipt without loading queued input or complete output. */
+  public getActionStatus(id: string): IActionReceipt | null {
+    return this._receipt(id, false);
+  }
+
   /**
    * Resolves exact native input identities and content hashes; native roles grant no identity.
    * Claude steers name their action UUID while retaining the original target turn.

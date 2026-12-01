@@ -4,7 +4,8 @@ import { DatabaseSync } from 'node:sqlite';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createAgentHq, type IAgentHq } from 'jg-agent-hq';
-import type { IBrowserAction } from 'jg-agent-hq/contracts';
+import { MAX_RESULT_BYTES, TurnResultSchema, type IBrowserAction } from 'jg-agent-hq/contracts';
+import { expectToRejectCode } from 'jg-exception/testing';
 import { expect, test, vi } from 'vitest';
 
 import { installCodexFixture } from '../../../scripts/test-support/index.js';
@@ -211,6 +212,62 @@ test('startup quarantines a submitted receipt and never dispatches it automatica
     const execute = vi.fn(async () => undefined);
     expect((await next.performBrowserAction(input, 'operator', execute)).state).toBe('uncertain');
     expect(execute).not.toHaveBeenCalled();
+  });
+});
+
+test('receipt status preserves exact operator and native metadata without loading a near-limit result', async () => {
+  await withRuntime(async ({ runtime, workspaceRoot, stateRoot, reopen }) => {
+    const original = await requestFor(runtime);
+    const input: IBrowserAction = {
+      ...original,
+      command: {
+        kind: 'native',
+        action: {
+          id: randomUUID(),
+          runtimeEpoch: original.runtimeEpoch,
+          command: { kind: 'thread-create', provider: 'codex', workspaceRoot, name: 'status' },
+        },
+      },
+    };
+    const receipt = await runtime.performBrowserAction(input, 'operator', async (action, id) => {
+      if (action.command.kind !== 'native') throw new Error('unexpected command');
+      await runtime.request({ kind: 'action', action: { ...action.command.action, id } });
+    });
+    await runtime.close();
+    const result = TurnResultSchema.parse({
+      state: 'completed',
+      format: 'text',
+      text: 'x'.repeat(MAX_RESULT_BYTES - 256),
+      structuredOutput: null,
+      isComplete: true,
+      failure: null,
+      usage: null,
+    });
+    const database = new DatabaseSync(join(stateRoot, 'hq.sqlite'));
+    try {
+      expect(
+        database
+          .prepare('UPDATE agent_hq_action SET result = ? WHERE id = ?')
+          .run(JSON.stringify(result), receipt.nativeActionId).changes,
+      ).toBe(1);
+    } finally {
+      database.close();
+    }
+    const next = await reopen();
+    const full = await next.readBrowserAction(input.id, 'operator');
+    expect(full?.native?.result?.text?.length).toBe(MAX_RESULT_BYTES - 256);
+    const status = await next.readBrowserActionStatus(input.id, 'operator');
+    expect(status).toStrictEqual({
+      ...full,
+      native: { ...full!.native, queuedInput: null, result: null },
+    });
+    expect(Buffer.byteLength(JSON.stringify(status))).toBeLessThan(4096);
+    expect(await next.readBrowserActionStatus(input.id, 'someone-else')).toBeNull();
+    expect(await next.readBrowserActionStatus(randomUUID(), 'operator')).toBeNull();
+    await expectToRejectCode(
+      next.readBrowserActionStatus('invalid', 'operator'),
+      'JG_AGENT_HQ_REQUEST_INVALID',
+    );
   });
 });
 

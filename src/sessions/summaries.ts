@@ -13,12 +13,18 @@ import type { IClaudeSessions } from './types.js';
  * Adds the terminal that runs a session and its background commands, which only Claude reports.
  * @returns The summary with both.
  */
-export const withListing = (summary: IThreadSummary, claude: IClaudeSessions): IThreadSummary => ({
-  ...summary,
-  terminal: summary.provider === 'claude' ? claude.terminalOf(summary.nativeId) : null,
-  backgroundCommands:
-    summary.provider === 'claude' ? claude.backgroundCommandsOf(summary.nativeId) : 0,
-});
+export const withListing = (summary: IThreadSummary, claude: IClaudeSessions): IThreadSummary => {
+  const isClaude = summary.provider === 'claude';
+  const background = isClaude ? claude.backgroundOf(summary.nativeId) : null;
+  const next = {
+    ...summary,
+    terminal: isClaude ? claude.terminalOf(summary.nativeId) : null,
+    backgroundCommands: background?.count ?? 0,
+  };
+  if (background?.isComplete === false) next.backgroundCommandsIncomplete = true;
+  else delete next.backgroundCommandsIncomplete;
+  return next;
+};
 
 /**
  * Summarizes managed threads as `threads` does, each in the state its record maps to.

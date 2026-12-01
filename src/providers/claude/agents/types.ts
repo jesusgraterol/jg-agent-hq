@@ -2,6 +2,7 @@ import { z } from 'zod';
 
 import type { IObservationPace, ISessionTerminal } from '../../../contracts/index.js';
 import type { IControlObservation, IControlSnapshot } from '../../index.js';
+import type { IClaudeBackgroundObservation } from '../background/index.js';
 
 // one shared inventory brackets owned activity without introducing session-specific polls
 export type IClaudeOwnedObserver = {
@@ -29,11 +30,10 @@ export const ClaudeAgentsSchema = z.array(ClaudeAgentSchema).max(1024);
 // what the latest run reported about one session, with the background tasks its transcript records
 export type IListedSession = {
   cwd: string;
+  pid: number;
   terminal: ISessionTerminal;
   startedAt: number | null;
-  // the Claude project directory that holds its transcript, once found
-  directory: string | null;
-  backgroundCommands: number;
+  background: IClaudeBackgroundObservation;
 };
 
 // the running poll, with what its latest run listed
@@ -41,8 +41,7 @@ export type IClaudeAgentsObserver = {
   setPace(pace: IObservationPace): void;
   workspaceOf(nativeId: string): string | undefined;
   terminalOf(nativeId: string): ISessionTerminal | null;
-  backgroundCommandsOf(nativeId: string): number;
-  refreshBackgroundCommands(nativeId: string): Promise<number>;
+  backgroundOf(nativeId: string): IClaudeBackgroundObservation | undefined;
   backgroundSessionIds(): string[];
   close(): Promise<void>;
 };

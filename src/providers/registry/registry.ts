@@ -518,6 +518,12 @@ export const createProviderRegistry = (
       const entry = entries.get(provider);
       return !!entry && quarantineOwned(entry, source, cause);
     },
+    /** Reads the Claude adapter's owned evidence without starting a controller or native request. */
+    hasClaudeBackgroundEvidence(nativeId: string): boolean | undefined {
+      const entry = entries.get('claude');
+      if (isClosing || entry?.failure) return;
+      return entry?.adapter?.hasBackgroundEvidence?.(nativeId);
+    },
     /** @returns Current owned handles before a shared inventory, without opening an adapter. */
     snapshotControls(provider: IProviderId): IControlSnapshot[] {
       const entry = entries.get(provider);

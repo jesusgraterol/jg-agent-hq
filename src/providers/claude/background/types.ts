@@ -63,6 +63,9 @@ export type IBackgroundEvents = {
 // a byte budget that reads of several transcripts share, each read taking what it uses
 export type IReadBudget = { remaining: number };
 
+// A count retains its last complete value while the same transcript catches up.
+export type IClaudeBackgroundObservation = { count: number; isComplete: boolean };
+
 // the background tasks of each Claude session, counted from its transcript
 export type IClaudeBackgroundTasks = {
   update(
@@ -70,6 +73,6 @@ export type IClaudeBackgroundTasks = {
     directory: string,
     startedAt: number | null,
     budget: IReadBudget,
-  ): Promise<number>;
+  ): Promise<IClaudeBackgroundObservation>;
   forget(nativeId: string): void;
 };

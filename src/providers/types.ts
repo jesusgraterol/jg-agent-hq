@@ -190,6 +190,8 @@ export type IAgentProvider = {
   isControlQuarantined?(source: IControlSource): boolean;
   /** @returns Whether the exact owned controller contained the interpretation failure. */
   quarantineControl?(source: IControlSource, cause?: unknown): boolean;
+  /** @returns Whether a known owned controller can establish its background activity. */
+  hasBackgroundEvidence?(nativeId: string): boolean | undefined;
   /** @returns Snapshots of the live owned handles before a shared inventory request. */
   snapshotControls?(): IControlSnapshot[];
   /** Applies one complete native inventory, or unknown evidence after a failed request. */

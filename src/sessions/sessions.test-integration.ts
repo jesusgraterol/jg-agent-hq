@@ -975,6 +975,11 @@ test("active observed sessions take their workspace from the Claude poll and fro
     const directory = join(fixture.workspaceRoot, 'packages', 'app');
     await mkdir(directory, { recursive: true });
     const [busy, idle] = [randomUUID(), randomUUID()];
+    // this idle process has a transcript that establishes zero background commands
+    await writeFile(
+      fixture.transcript(idle),
+      `${JSON.stringify(claudeRecord(fixture.workspaceRoot, idle))}\n`,
+    );
     await writeFixtureControl(fixture.root, 'claude-agents.json', {
       agents: [
         { pid: 1, cwd: directory, kind: 'interactive', sessionId: busy, status: 'busy' },

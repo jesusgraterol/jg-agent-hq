@@ -13,7 +13,12 @@ import {
   RESULT_MARKER,
   TASK_MARKERS,
 } from './constants.js';
-import type { IBackgroundEvents, IClaudeBackgroundTasks, IReadBudget } from './types.js';
+import type {
+  IBackgroundEvents,
+  IClaudeBackgroundObservation,
+  IClaudeBackgroundTasks,
+  IReadBudget,
+} from './types.js';
 import { readBackgroundEvents } from './utilities.js';
 
 const fstatAsync = promisify(fstat);
@@ -24,8 +29,10 @@ const closeAsync = promisify(close);
 type IScan = {
   identity: string;
   startedAt: number | null;
-  // the first byte of the first line not yet read whole
+  // the first unread record, or the next unread byte while skipping an oversized record
   offset: number;
+  isSkippingOversizedLine: boolean;
+  lastCount: number;
   open: Set<string>;
   ended: Set<string>;
   stopCalls: Map<string, string>;
@@ -90,26 +97,25 @@ const readLine = (scan: IScan, line: Buffer): void => {
  * since the last read, in chunks, within the byte budget the caller shares across reads. A
  * replaced or shortened transcript, or a new Claude process, is read again from its start. A
  * line longer than the history reader's record limit is skipped.
- * @returns The counter: `update` resolves to the session's running tasks, or 0 while its read
- * hasn't reached the transcript's end or the transcript can't be read; updates of one session run
- * one at a time, and `forget` drops a session's state.
+ * @returns The last complete task count and whether the current snapshot is complete. Updates of
+ * one session run one at a time, and `forget` drops its evidence.
  */
 export const createClaudeBackgroundTasks = (): IClaudeBackgroundTasks => {
   const scans = new Map<string, IScan>();
-  const queues = new Map<string, Promise<number>>();
+  const queues = new Map<string, Promise<IClaudeBackgroundObservation>>();
 
   const scanTranscript = async (
     nativeId: string,
     directory: string,
     startedAt: number | null,
     budget: IReadBudget,
-  ): Promise<number> => {
+  ): Promise<IClaudeBackgroundObservation> => {
     let fd: number;
     try {
       fd = openTranscript(directory, nativeId);
     } catch {
       scans.delete(nativeId);
-      return 0;
+      return { count: 0, isComplete: false };
     }
     try {
       const stat = await fstatAsync(fd);
@@ -125,6 +131,8 @@ export const createClaudeBackgroundTasks = (): IClaudeBackgroundTasks => {
           identity,
           startedAt,
           offset: 0,
+          isSkippingOversizedLine: false,
+          lastCount: 0,
           open: new Set(),
           ended: new Set(),
           stopCalls: new Map(),
@@ -132,13 +140,16 @@ export const createClaudeBackgroundTasks = (): IClaudeBackgroundTasks => {
         };
         scans.set(nativeId, scan);
       }
+      if (scan.offset === stat.size)
+        return { count: scan.lastCount, isComplete: !scan.isSkippingOversizedLine };
+      if (budget.remaining <= 0) return { count: scan.lastCount, isComplete: false };
       const chunk = Buffer.alloc(CHUNK_BYTES);
       let position = scan.offset;
       let lineStart = position;
       // the start of a line that spans chunks, unless it outgrew the record limit
       let parts: Buffer[] = [];
       let partBytes = 0;
-      let isOversized = false;
+      let isOversized = scan.isSkippingOversizedLine;
       while (position < stat.size && budget.remaining > 0) {
         const length = Math.min(CHUNK_BYTES, stat.size - position, budget.remaining);
         const { bytesRead } = await readAsync(fd, chunk, 0, length, position);
@@ -170,12 +181,15 @@ export const createClaudeBackgroundTasks = (): IClaudeBackgroundTasks => {
         }
         position += bytesRead;
       }
-      // a line still being written is read again, whole, by the next update
-      scan.offset = lineStart;
-      return position >= stat.size ? scan.open.size : 0;
+      // a partial record is reread whole, while an oversized one can never be parsed
+      scan.offset = isOversized ? position : lineStart;
+      scan.isSkippingOversizedLine = isOversized;
+      const isComplete = !isOversized && lineStart === stat.size;
+      if (isComplete) scan.lastCount = scan.open.size;
+      return { count: scan.lastCount, isComplete };
     } catch {
       scans.delete(nativeId);
-      return 0;
+      return { count: 0, isComplete: false };
     } finally {
       await closeAsync(fd).catch(() => undefined);
     }
@@ -183,7 +197,7 @@ export const createClaudeBackgroundTasks = (): IClaudeBackgroundTasks => {
 
   return {
     update(nativeId, directory, startedAt, budget) {
-      const next = (queues.get(nativeId) ?? Promise.resolve(0)).then(() =>
+      const next = (queues.get(nativeId) ?? Promise.resolve()).then(() =>
         scanTranscript(nativeId, directory, startedAt, budget),
       );
       queues.set(nativeId, next);

@@ -46,12 +46,13 @@ export const toAgentState = (agent: IClaudeAgent): ISessionState =>
 /**
  * Polls `claude agents --json` while the runtime runs and records the complete list of active
  * sessions inside the allowed workspaces, each with its resolved `cwd` as its folder, so a session
- * missing from a run is closed. A failed, late, oversized or malformed run changes nothing. Runs
+ * missing from a run is closed. Unavailable runs retain the last listing as incomplete. Runs
  * follow one another at the `background` pace until `setPace` selects another, which takes effect
  * with an immediate run.
  *
  * Before it records their states, each run counts every listed session's background tasks from
  * its transcript, read since its Claude process started, within one byte budget for the whole run.
+ * The first eligible transcript rotates so every listed session gets time to catch up.
  * A transcript is looked for in the Claude project directory of the session's `cwd`, then in that
  * of the workspace `locateTranscript` resolves for its indexed transcript.
  * @param record Records the states of the sessions a run listed.
@@ -59,8 +60,7 @@ export const toAgentState = (agent: IClaudeAgent): ISessionState =>
  * @param locateTranscript Resolves to the workspace root of a session's indexed transcript, or null.
  * @param owned Captures live controller revisions before the shared inventory and receives its evidence.
  * @returns A handle that sets the pace, reports each listed session's `cwd`, the terminal that runs
- * it and its background tasks from the latest run, reads a session's tasks again on request, and
- * whose close stops polling and waits for a run in progress.
+ * it and its background observation from the latest run. Closing waits for a run in progress.
  */
 export const observeClaudeAgents = (
   record: (sessions: IObservedSession[]) => Promise<void>,
@@ -73,6 +73,7 @@ export const observeClaudeAgents = (
   const allowedDirectories = new Map<string, string | null>();
   // what the latest run listed about each session, which no other source reports
   let listedSessions = new Map<string, IListedSession>();
+  let lastFirstScan = '';
   const background = createClaudeBackgroundTasks();
   let pace = 'background' as IObservationPace;
   let wait = new AbortController();
@@ -114,6 +115,8 @@ export const observeClaudeAgents = (
       });
       agents = ClaudeAgentsSchema.parse(JSON.parse(stdout));
     } catch {
+      for (const session of listedSessions.values())
+        session.background = { ...session.background, isComplete: false };
       owned?.complete(captured, null);
       return;
     }
@@ -142,28 +145,53 @@ export const observeClaudeAgents = (
         sessions.push({ nativeId: agent.sessionId, state: toAgentState(agent), workspaceRoot });
         listed.set(agent.sessionId, {
           cwd: agent.cwd,
+          pid: agent.pid,
           terminal:
             agent.kind === 'background' && agent.id
               ? { kind: 'background', attachId: agent.id }
               : { kind: 'interactive' },
           startedAt: agent.startedAt ?? null,
-          directory: null,
-          backgroundCommands: 0,
+          background: { count: 0, isComplete: false },
         });
       }
     }
     // counts are current before the states they explain are recorded
     const budget = { remaining: READ_BUDGET_BYTES };
+    const candidates: [nativeId: string, session: IListedSession, directory: string][] = [];
     for (const [nativeId, session] of listed) {
       if (lifetime.signal.aborted) return;
-      session.directory = await findDirectory(nativeId, session.cwd);
-      if (session.directory !== null)
-        session.backgroundCommands = await background.update(
+      const previous = listedSessions.get(nativeId);
+      if (
+        previous &&
+        (previous.pid !== session.pid ||
+          previous.startedAt !== session.startedAt ||
+          previous.cwd !== session.cwd)
+      ) {
+        previous.background = { count: 0, isComplete: false };
+        background.forget(nativeId);
+      }
+      const directory = await findDirectory(nativeId, session.cwd);
+      if (directory === null) background.forget(nativeId);
+      else candidates.push([nativeId, session, directory]);
+    }
+    if (candidates.length > 0) {
+      // native listing order can change between passes
+      candidates.sort(([left], [right]) => (left < right ? -1 : left > right ? 1 : 0));
+      const start = Math.max(
+        0,
+        candidates.findIndex(([nativeId]) => nativeId > lastFirstScan),
+      );
+      lastFirstScan = candidates[start]![0];
+      for (let index = 0; index < candidates.length; index += 1) {
+        if (lifetime.signal.aborted) return;
+        const [nativeId, session, directory] = candidates[(start + index) % candidates.length]!;
+        session.background = await background.update(
           nativeId,
-          session.directory,
+          directory,
           session.startedAt,
           budget,
         );
+      }
     }
     if (lifetime.signal.aborted) return;
     for (const nativeId of listedSessions.keys())
@@ -189,28 +217,10 @@ export const observeClaudeAgents = (
     },
     workspaceOf: (nativeId) => listedSessions.get(nativeId)?.cwd,
     terminalOf: (nativeId) => listedSessions.get(nativeId)?.terminal ?? null,
-    backgroundCommandsOf: (nativeId) => listedSessions.get(nativeId)?.backgroundCommands ?? 0,
-    async refreshBackgroundCommands(nativeId: string): Promise<number> {
-      const session = listedSessions.get(nativeId);
-      if (!session) return 0;
-      session.directory ??= await findDirectory(nativeId, session.cwd);
-      if (session.directory === null) return 0;
-      session.backgroundCommands = await background.update(
-        nativeId,
-        session.directory,
-        session.startedAt,
-        { remaining: READ_BUDGET_BYTES },
-      );
-      // a poll that stopped listing the session while this read ran forgot it before the read ended
-      if (!listedSessions.has(nativeId)) {
-        background.forget(nativeId);
-        return 0;
-      }
-      return session.backgroundCommands;
-    },
+    backgroundOf: (nativeId) => listedSessions.get(nativeId)?.background,
     backgroundSessionIds: () =>
       [...listedSessions].flatMap(([nativeId, session]) =>
-        session.backgroundCommands > 0 ? [nativeId] : [],
+        session.background.count > 0 || !session.background.isComplete ? [nativeId] : [],
       ),
     async close(): Promise<void> {
       lifetime.abort();

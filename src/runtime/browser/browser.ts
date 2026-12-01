@@ -9,20 +9,23 @@ import type { IStore } from '../../store/index.js';
 import { HQ_ERRORS } from '../../errors/index.js';
 
 const OperatorSchema = z.string().min(1).max(256);
+const ReceiptLookupSchema = z.object({ id: z.uuid(), operatorId: OperatorSchema });
 
 /** Serializes host admission and owns effects independently of an HTTP connection. */
 export const createBrowserActions = (store: IStore) => {
   const pending = new Set<Promise<IBrowserReceipt>>();
   let isClosing = false;
-  const read = async (id: string, operatorId: string): Promise<IBrowserReceipt | null> => {
-    const parsed = z
-      .object({ id: z.uuid(), operatorId: OperatorSchema })
-      .safeParse({ id, operatorId });
+  const read = async (
+    id: string,
+    operatorId: string,
+    select: 'getAction' | 'getActionStatus',
+  ): Promise<IBrowserReceipt | null> => {
+    const parsed = ReceiptLookupSchema.safeParse({ id, operatorId });
     if (!parsed.success)
       throw HQ_ERRORS.create('requestInvalid', { data: { kind: 'invalid-request' } });
-    const receipt = await store.call('browser', 'get', id, operatorId);
+    const receipt = await store.call('browser', 'get', parsed.data.id, parsed.data.operatorId);
     if (receipt?.kind === 'native')
-      receipt.native = await store.call('reads', 'getAction', receipt.nativeActionId);
+      receipt.native = await store.call('reads', select, receipt.nativeActionId);
     return receipt;
   };
   const perform = (
@@ -51,14 +54,15 @@ export const createBrowserActions = (store: IStore) => {
           throw cause;
         }
       }
-      return (await read(action.data.id, operatorId))!;
+      return (await read(action.data.id, operatorId, 'getAction'))!;
     })();
     pending.add(task);
     void task.finally(() => pending.delete(task)).catch(() => undefined);
     return task;
   };
   return {
-    read,
+    read: (id: string, operatorId: string) => read(id, operatorId, 'getAction'),
+    readStatus: (id: string, operatorId: string) => read(id, operatorId, 'getActionStatus'),
     perform,
     close: async () => {
       isClosing = true;

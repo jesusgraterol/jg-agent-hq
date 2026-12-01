@@ -151,24 +151,21 @@ export const createAgentHq = async (options: IAgentHqOptions): Promise<IAgentHq>
   );
   // a long-poll on session states reads again once a worker call recorded a new transition
   projection.onTransition(() => actions.polls.notify({ kind: 'transitions' }));
-  /*
-   * What session reads join to each summary: the poll's listing and, for a session HQ runs, the
-   * background commands its live window holds, the larger count winning for a session in both.
-   */
+  // summaries join retained observer and owned-controller evidence without another transcript read
   const liveKey = (provider: string, nativeId: string) => JSON.stringify([provider, nativeId]);
   const claudeSessions: IClaudeSessions = {
     workspaceOf: (nativeId) => claudeAgents.workspaceOf(nativeId),
     terminalOf: (nativeId) => claudeAgents.terminalOf(nativeId),
-    backgroundCommandsOf: (nativeId) =>
-      Math.max(
-        actions.live.backgroundCommandsOf(liveKey('claude', nativeId)),
-        claudeAgents.backgroundCommandsOf(nativeId),
-      ),
-    refreshBackgroundCommands: async (nativeId) =>
-      Math.max(
-        actions.live.backgroundCommandsOf(liveKey('claude', nativeId)),
-        await claudeAgents.refreshBackgroundCommands(nativeId),
-      ),
+    backgroundOf: (nativeId) => {
+      const listed = claudeAgents.backgroundOf(nativeId);
+      const isOwnedComplete = providers.hasClaudeBackgroundEvidence(nativeId);
+      if (listed && isOwnedComplete !== true) return listed;
+      const ownCount = actions.live.backgroundCommandsOf(liveKey('claude', nativeId));
+      return {
+        count: ownCount,
+        isComplete: isOwnedComplete ?? ownCount === 0,
+      };
+    },
     backgroundSessions: () => [
       ...actions.live.backgroundKeys().flatMap((key) => {
         const parsed = z.tuple([z.string(), z.string()]).safeParse(JSON.parse(key));
@@ -417,6 +414,8 @@ export const createAgentHq = async (options: IAgentHqOptions): Promise<IAgentHq>
     performBrowserAction: (input, operatorId, execute) =>
       storage.run(() => browser.perform(input, operatorId, execute)),
     readBrowserAction: (id, operatorId) => storage.run(() => browser.read(id, operatorId)),
+    readBrowserActionStatus: (id, operatorId) =>
+      storage.run(() => browser.readStatus(id, operatorId)),
     createSnapshot: (destination) => captureHqSnapshot(snapshotContext, destination),
   };
   warmUp = startWarmUp(providers, projection, allowedRoots, storage.background);

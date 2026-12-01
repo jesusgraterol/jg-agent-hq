@@ -1,5 +1,10 @@
 # Changelog
 
+## 13.8.0
+
+- Report incomplete Claude background activity separately from the last known count. The existing observer shares one read budget across terminal sessions, rotates their order and resumes past oversized records. Session detail reads use the observer's published count.
+- Add the operator-scoped Node method `readBrowserActionStatus` for exact browser receipt metadata. The database omits queued input and result bodies for this read.
+
 ## 13.7.1
 
 - Release the settled reservation after a definitively rejected Codex resume and quarantine its known native identity. Explicit recovery can rejoin that same session without restarting HQ or replaying input, including after a rejected recovery attempt.

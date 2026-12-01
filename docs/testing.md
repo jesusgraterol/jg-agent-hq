@@ -84,6 +84,10 @@ The timeout regression uses a uniquely named disposable child test and removes i
 
 The Claude agents tests release each five-second observer interval and wait for the real native run and its state writes to finish. Their pace test still verifies the requested 5/30-second lengths and immediate pace changes. Late-output tests retain the real ten-second child-process deadline; ownership, cancellation, SQLite, IPC, and shutdown behavior remain real.
 
+Observer coverage includes a cold scan, same-identity catch-up, oversized records that span passes, a replaced transcript and process, and confirmed zero. A sparse multi-transcript backlog verifies that other sessions make progress while the largest remains incomplete. Session reads keep the published count until a poll supplies newer evidence. Browser receipt tests reopen real SQLite with a near-limit native result and compare the full and metadata-only reads, including operator isolation. These fixture tests complement actual Claude control and observation qualification.
+
+Owned qualification on 2026-12-01 UTC used Claude Code 2.1.332 and Node.js 24.15.0 on Linux. A managed conversation acknowledged and completed ordinary input under its original native identity. A separate Claude process appeared in the native inventory with the exact test workspace and PID. The package projected one running background command, then a complete count of zero after it finished. Both disposable runtimes and the external process group were closed and their workspace artifacts removed.
+
 Important guarantees remain required regardless of cost. A timeout, privacy or ownership boundary, durable action acknowledgement, or recovery check does not become secondary because it is slow.
 
 ## Verification

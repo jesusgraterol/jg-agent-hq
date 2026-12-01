@@ -39,6 +39,7 @@ export const createClaudeProviderFactory = (
       getUnconfirmedInputActionId: control.getUnconfirmedInputActionId,
       isControlQuarantined: control.isControlQuarantined,
       quarantineControl: control.quarantineControl,
+      hasBackgroundEvidence: control.hasBackgroundEvidence,
       snapshotControls: control.snapshotControls,
       observeControls: control.observeControls,
       get state() {

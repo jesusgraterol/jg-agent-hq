@@ -6,7 +6,12 @@ import { suffixThreadName } from '../../sessions/names/index.js';
 
 import type { IStatements } from '../utilities.js';
 
-import { ACTION_RECEIPT_COLUMNS, CONTROLLED_THREAD_CAPACITY, THREAD_COLUMNS } from './constants.js';
+import {
+  ACTION_RECEIPT_COLUMNS,
+  ACTION_STATUS_RECEIPT_COLUMNS,
+  CONTROLLED_THREAD_CAPACITY,
+  THREAD_COLUMNS,
+} from './constants.js';
 import { toActionReceipt, toManagedThread } from './transformers.js';
 import type { IActionReceiptRow, IThreadRow } from './types.js';
 
@@ -34,9 +39,9 @@ export abstract class ControlModel {
     this._digestKey = digestKey;
   }
 
-  /** Returns one receipt, including an undelivered queue body when present. */
-  protected _receipt(id: string): IActionReceipt | null {
-    const action = this._action(id);
+  /** Returns one exact receipt with either its complete bodies or metadata only. */
+  protected _receipt(id: string, includeBodies = true): IActionReceipt | null {
+    const action = this._action(id, includeBodies);
     return action ? toActionReceipt(action) : null;
   }
 
@@ -65,10 +70,11 @@ export abstract class ControlModel {
     );
   }
 
-  protected _action(id: string): IActionReceiptRow | null {
+  protected _action(id: string, includeBodies = true): IActionReceiptRow | null {
+    const columns = includeBodies ? ACTION_RECEIPT_COLUMNS : ACTION_STATUS_RECEIPT_COLUMNS;
     return (
       this._statements.get<IActionReceiptRow>(
-        `SELECT ${ACTION_RECEIPT_COLUMNS} FROM agent_hq_action WHERE id = ?`,
+        `SELECT ${columns} FROM agent_hq_action WHERE id = ?`,
         id,
       ) ?? null
     );

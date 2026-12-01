@@ -222,16 +222,17 @@ export const ThreadSummarySchema = z.object({
   historyState: z.enum(['available', 'unavailable']),
   // the terminal that runs the session, while one does; always null for Codex
   terminal: SessionTerminalSchema.nullable(),
-  // the background tasks the session runs, which Claude resumes it after; 0 when none or unknown
+  // the last complete count for this process, or 0 when there is none
   backgroundCommands: z.number().int().nonnegative(),
+  backgroundCommandsIncomplete: z.literal(true).optional(),
   // the session a Claude session's chat continues in, when its transcript names one beside it
   continuedIn: NativeIdSchema.nullable(),
 });
 export type IThreadSummary = z.infer<typeof ThreadSummarySchema>;
 
 /*
- * Every running and waiting session, and every idle one that runs background commands, newest
- * state change first, with whether more are active.
+ * Running and waiting sessions, plus idle sessions with background work or incomplete external
+ * Claude activity, newest state change first, with whether more are active.
  */
 export const ActiveSessionsSchema = z.object({
   data: z.array(ThreadSummarySchema).max(MAX_PAGE_SIZE),
