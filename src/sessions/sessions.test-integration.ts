@@ -12,11 +12,12 @@ import type {
   IEvidencePage,
   IHqRequestInput,
 } from 'jg-agent-hq/contracts';
-import { expect, test, vi } from 'vitest';
+import { expect, onTestFinished, test, vi } from 'vitest';
 
 import {
   claudeRecord,
   countHeldDelays,
+  releaseHeldDelays,
   startHoldingDelays,
   stopHoldingDelays,
   withClaudeRuntime,
@@ -969,8 +970,11 @@ test('active sessions list managed sessions that run or wait, newest state chang
 });
 
 test("active observed sessions take their workspace from the Claude poll and from Codex's first read", async () => {
+  startHoldingDelays(30);
+  onTestFinished(stopHoldingDelays);
   await withClaudeRuntime(async (fixture) => {
-    await fixture.request({ kind: 'observation-pace', pace: 'live' });
+    // the startup read can precede test data; release the next poll only after writing it
+    await expect.poll(() => countHeldDelays(30), { timeout: 12_000 }).toBe(1);
     // a terminal Claude session working in a subdirectory whose history was never read
     const directory = join(fixture.workspaceRoot, 'packages', 'app');
     await mkdir(directory, { recursive: true });
@@ -992,8 +996,11 @@ test("active observed sessions take their workspace from the Claude poll and fro
         },
       ],
     });
+    expect(releaseHeldDelays(30)).toBe(1);
     await expect
-      .poll(async () => (await readActive(fixture)).data.map((session) => session.nativeId))
+      .poll(async () => (await readActive(fixture)).data.map((session) => session.nativeId), {
+        timeout: 12_000,
+      })
       .toStrictEqual([busy]);
     // a Codex session another client drives, waiting for approval
     const status = { type: 'active', activeFlags: ['waitingOnApproval'] };
