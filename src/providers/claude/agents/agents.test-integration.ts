@@ -645,7 +645,9 @@ test(
       expect((await listedCounts()).get(working)).toBe(0);
       await report(fixture, { malformed: true });
       expect(await readBackground(quiet)).toStrictEqual([1, true]);
-      // the same transcript under a replacement process has no tasks from the earlier process
+      // an earlier start remains informational if a replacement process has no start time
+      await report(fixture, { agents: [{ ...agent(quiet), pid: 3, startedAt: undefined }] });
+      expect(await readBackground(quiet)).toStrictEqual([1, true]);
       await report(fixture, {
         agents: [{ ...agent(quiet), pid: 3, startedAt: Date.parse('2026-10-19T12:00:00.000Z') }],
       });

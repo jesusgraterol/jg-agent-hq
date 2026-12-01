@@ -185,12 +185,12 @@ export const observeClaudeAgents = (
       for (let index = 0; index < candidates.length; index += 1) {
         if (lifetime.signal.aborted) return;
         const [nativeId, session, directory] = candidates[(start + index) % candidates.length]!;
-        session.background = await background.update(
-          nativeId,
-          directory,
-          session.startedAt,
-          budget,
-        );
+        const observation = await background.update(nativeId, directory, session.startedAt, budget);
+        // without a start time, a record can belong to an earlier process of the same session
+        session.background =
+          session.startedAt === null && observation.count > 0
+            ? { ...observation, isComplete: false }
+            : observation;
       }
     }
     if (lifetime.signal.aborted) return;
