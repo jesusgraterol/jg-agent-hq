@@ -601,9 +601,17 @@ export class ControlAdmission extends ControlModel {
       if (thread.runtime_epoch !== this._epoch || !thread.native_id) this._conflict();
       return;
     }
-    if (thread.pending_action_id && thread.runtime_epoch === this._epoch) this._conflict();
-    // a session HQ closed may be deleted by an action of this runtime
-    if (this.__hasActionInFlight(thread)) this._conflict();
+    if (thread.pending_action_id && thread.runtime_epoch === this._epoch) {
+      if (control !== 'recoverable' || !isVerifiedCodexRecovery || thread.ownership !== 'uncertain')
+        this._conflict();
+      // Earlier runtimes of this package left definitively rejected sends in the pending slot.
+      const pending = this._action(thread.pending_action_id, false);
+      if (pending?.delivery !== 'failed' || !this._isUnstartedCodexMessage(thread, pending))
+        this._conflict();
+    } else if (this.__hasActionInFlight(thread)) {
+      // a session HQ closed may be deleted by an action of this runtime
+      this._conflict();
+    }
     if (control === 'resumable') {
       if (
         thread.ownership !== 'managed' ||

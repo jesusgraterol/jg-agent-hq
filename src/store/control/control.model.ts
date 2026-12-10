@@ -13,7 +13,7 @@ import {
   THREAD_COLUMNS,
 } from './constants.js';
 import { toActionReceipt, toManagedThread } from './transformers.js';
-import type { IActionReceiptRow, IThreadRow } from './types.js';
+import type { IActionReceiptRow, IActionRow, IThreadRow } from './types.js';
 
 /**
  * Owns the control ledger's shared records inside the dedicated SQLite worker. Its reads,
@@ -77,6 +77,24 @@ export abstract class ControlModel {
         `SELECT ${columns} FROM agent_hq_action WHERE id = ?`,
         id,
       ) ?? null
+    );
+  }
+
+  /** Matches the current thread's exact pending Codex message with no recorded turn. */
+  protected _isUnstartedCodexMessage(thread: IThreadRow, action: IActionRow): boolean {
+    return (
+      thread.provider === 'codex' &&
+      thread.native_id !== null &&
+      thread.runtime_epoch === this._epoch &&
+      thread.pending_action_id === action.id &&
+      thread.active_turn_id === null &&
+      action.thread_id === thread.id &&
+      action.provider === 'codex' &&
+      action.runtime_epoch === this._epoch &&
+      action.kind === 'message' &&
+      action.phase === 'turn' &&
+      action.native_turn_id === null &&
+      action.completion === null
     );
   }
 

@@ -213,13 +213,13 @@ export class ControlOutcomes extends ControlModel {
           );
         else if (
           outcome.kind === 'failed' &&
-          action.phase === 'resume' &&
           thread?.provider === 'codex' &&
           thread.native_id !== null &&
           thread.runtime_epoch === this._epoch &&
-          thread.pending_action_id === action.id
+          thread.pending_action_id === action.id &&
+          (action.phase === 'resume' || this._isUnstartedCodexMessage(thread, action))
         ) {
-          // a rejected binding stays quarantined, but its settled failure cannot hold recovery's slot
+          // quarantine the identity and release only the settled failure's reservation
           this._statements.run(
             "UPDATE agent_hq_thread SET ownership = 'uncertain', pending_action_id = NULL, state = 'unknown', updated_at = ? WHERE id = ?",
             now,
