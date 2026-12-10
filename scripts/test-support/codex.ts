@@ -137,7 +137,7 @@ else {
     const statusOf = (thread) => control.threadStatuses?.[thread.id] ?? thread.status;
     if (control.emitOnce) writeFileSync(join(directory,'control.json'),JSON.stringify({...control,emit:undefined,emitRequests:undefined,emitOversized:undefined,emitOnce:undefined}));
     if (control.emit) for (const event of control.emit) notify(event.method,event.params);
-    // emitRequests sends server requests, such as another client's approvals, with their own IDs
+    // emitRequests sends raw envelopes, such as server requests or late responses
     if (control.emitRequests) for (const native of control.emitRequests) send(JSON.stringify(native));
     // emitOversized sends that many messages over the 32 MiB frame limit, in fragments with fragmentFrames
     for (let index = 0; index < (control.emitOversized ?? 0); index += 1) send('"'+'x'.repeat(34_603_008)+'"');
@@ -183,7 +183,8 @@ else {
     }
     if (method === 'thread/name/set') { managed.get(params.threadId).name=params.name;respond(request.id,{});return; }
     if (method === 'turn/start') {
-      if (control.rejectTurn) { send(JSON.stringify({id:request.id,error:{code:-32602,message:'Synthetic input rejection'}}));return; }
+      if (control.rejectTurn || control.rejectTurnActionId === request.id) { send(JSON.stringify({id:request.id,error:{code:-32602,message:'Synthetic input rejection'}}));return; }
+      if (control.disconnectTurnActionId === request.id) { process.stdout.end();return; }
       const thread = managed.get(params.threadId);
       thread.model=params.model??thread.model;thread.reasoningEffort=params.effort??thread.reasoningEffort;
       // a turn's tier also applies to the turns after it, and Codex reports the change

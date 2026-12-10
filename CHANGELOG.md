@@ -1,5 +1,10 @@
 # Changelog
 
+## 13.8.1
+
+- Release the pending slot when an ordinary Codex send definitively fails before a native turn is recorded. Explicit recovery can rejoin the same conversation in the current runtime, including from a failed slot retained by an earlier release.
+- Preserve failed receipts and prior turn history, pause queued input, and keep unconfirmed sends fenced. Recovery sends no input or settings.
+
 ## 13.8.0
 
 - Report incomplete Claude background activity separately from the last known count. The existing observer shares one read budget across terminal sessions, rotates their order and resumes past oversized records. Session detail reads use the observer's published count.

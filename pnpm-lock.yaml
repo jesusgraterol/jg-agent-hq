@@ -189,8 +189,8 @@ importers:
         specifier: 24.19.2
         version: 24.19.2
       jg-plans:
-        specifier: 0.6.1
-        version: 0.6.1
+        specifier: 0.7.0
+        version: 0.7.0
       prettier:
         specifier: 3.4.2
         version: 3.4.2
@@ -1712,8 +1712,8 @@ packages:
     peerDependencies:
       tailwindcss: ^4.3.3
 
-  jg-plans@0.6.1:
-    resolution: {integrity: sha512-jlliFrcUMaDDrOiZtRwzdvqDXwTdPgPSi3dupCCU6TrmSL0WG1qXL5YuanjDwTVZDI8kbzeHZIaL+ZOQZa4PMQ==}
+  jg-plans@0.7.0:
+    resolution: {integrity: sha512-F15T2TDVQlmzbGIP+xX8w2wvnh0I5rXVjsl27FxBmR9TCw2U0A98pn3WpmZWxDnf9lUxMNr7dcrQhL0lvXwffg==}
     engines: {node: '>=24.15.0'}
     hasBin: true
 
@@ -4272,7 +4272,7 @@ snapshots:
       '@fontsource-variable/ubuntu-sans-mono': 5.3.0
       tailwindcss: 4.3.3
 
-  jg-plans@0.6.1:
+  jg-plans@0.7.0:
     dependencies:
       jg-crypto: 0.3.0
       jg-exception: 1.7.1

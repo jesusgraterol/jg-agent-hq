@@ -66,6 +66,8 @@ Quarantined Codex records retain their producing epoch and turn evidence across 
 
 A definitively rejected Codex resume, including a recovery resume, leaves its failed receipt intact and quarantines the same native identity while releasing the settled action's reservation. After inspection, explicit recovery can rejoin it without restarting HQ or repeating input. Earlier queued input remains paused. An unconfirmed dispatched resume retains its reservation: an uncertain outcome does not establish rejection or permit another current-runtime resume.
 
+An ordinary Codex send that definitively fails before any native turn is recorded releases its pending reservation and leaves the session quarantined. Inspect the same native identity and confirm no competing controller before using `thread-recover` with `recovery: { kind: 'resume' }`. The current runtime can also recover an older record whose pending slot still points to that exact failed send, provided there is no recorded turn, completion or active turn. The join preserves the failed receipt and earlier history and sends no input or settings. Review paused queued entries before explicitly sending or cancelling them. If delivery is still uncertain, the pending reservation continues to fence current-runtime recovery.
+
 ## Off-machine durability
 
 The development helper examples/shared-storage.ts demonstrates a host-owned application table, maintenance, capture and offline restore using public exports. Capture already returns verified metadata, so the helper avoids an immediate extra full-database inspection. Its application transaction commits independently of capture. Inspect the restored values before starting a recovered runtime with explicitly chosen roots.
