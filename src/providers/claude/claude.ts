@@ -22,6 +22,8 @@ import { toClaudeSkills } from './control/index.js';
 
 // the session-less read process closes after this long without a read, and reopens on the next one
 const METADATA_IDLE_SECONDS = 300;
+// share a failed start across workspace reads until the next refresh
+const METADATA_RETRY_MS = 5_000;
 // a usage result read this recently answers the next read without asking Claude again
 const USAGE_KEPT_MS = 60_000;
 
@@ -39,8 +41,7 @@ export const createClaudeProvider = (store: IStore, additionalDirectories: strin
   let isClosing = false;
   // ends a read process that is still starting when the adapter closes
   const lifetime = new AbortController();
-  // the read process failed to start, which leaves Claude unavailable until the host restarts
-  let hasFailed = false;
+  let retryAt: number | undefined;
   let generation = 0;
   let reads = 0;
   let idleClose: AbortController | undefined;
@@ -100,8 +101,13 @@ export const createClaudeProvider = (store: IStore, additionalDirectories: strin
       return Promise.reject(
         HQ_ERRORS.create('claudeFailed', { data: { kind: 'agent-unavailable' } }),
       );
+    if (retryAt !== undefined && Date.now() >= retryAt) {
+      opening = undefined;
+      retryAt = undefined;
+    }
     return (opening ??= connect().catch((cause: unknown) => {
-      hasFailed = true;
+      // never replace a process whose shutdown we could not confirm
+      retryAt = isCleanupUnconfirmed(cause) ? Infinity : Date.now() + METADATA_RETRY_MS;
       throw cause;
     }));
   };
@@ -258,7 +264,7 @@ export const createClaudeProvider = (store: IStore, additionalDirectories: strin
     // a read process still starting reports idle, and one that failed or stopped unavailable
     get state(): 'idle' | 'ready' | 'unavailable' {
       if (connection?.isAvailable) return 'ready';
-      return connection || hasFailed ? 'unavailable' : 'idle';
+      return connection || retryAt !== undefined ? 'unavailable' : 'idle';
     },
     /**
      * Reads only a verified local transcript capability without resuming a session.
