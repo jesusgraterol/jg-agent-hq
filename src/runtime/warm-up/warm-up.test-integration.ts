@@ -38,11 +38,13 @@ test('the runtime connects Codex and indexes Claude history as it starts, before
           .poll(async () => (await readFile(join(root, 'calls.jsonl'), 'utf8')).slice(earlierCalls))
           .toContain('"method":"initialize"');
         await expect.poll(() => indexed(stateRoot, workspaceRoot)).toStrictEqual([nativeId]);
-        // the first request finds both providers ready
-        expect((await runtime.request({ kind: 'status' })).result.providers).toStrictEqual([
-          { provider: 'codex', state: 'ready', version: 'codex-cli/fixture' },
-          { provider: 'claude', state: 'ready', version: '2.1.304' },
-        ]);
+        // Codex can still be initializing when Claude has finished indexing
+        await expect
+          .poll(async () => (await runtime.request({ kind: 'status' })).result.providers)
+          .toStrictEqual([
+            { provider: 'codex', state: 'ready', version: 'codex-cli/fixture' },
+            { provider: 'claude', state: 'ready', version: '2.1.304' },
+          ]);
       } finally {
         await runtime.close();
       }

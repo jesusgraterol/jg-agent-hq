@@ -347,6 +347,59 @@ test('shutdown rejects a held native usage request and confirms the owned proces
   });
 });
 
+test('Claude discovery shares one retry after a failed warm-up without restarting HQ', async () => {
+  await withClaudeRuntime(
+    async ({ runtime: first, stateRoot, workspaceRoot, root, control, transcript }) => {
+      await first.close();
+      const nativeId = randomUUID();
+      await writeFile(
+        transcript(nativeId),
+        `${JSON.stringify(claudeRecord(workspaceRoot, nativeId))}\n`,
+      );
+      const earlierStarts = (await readPids(root)).length;
+      await control({ holdInitialization: true });
+      await withFrozenClock(async () => {
+        const runtime = await createAgentHq({ stateRoot, allowedRoots: [workspaceRoot] });
+        const state = async () =>
+          (await runtime.request({ kind: 'status' })).result.providers.find(
+            (provider) => provider.provider === 'claude',
+          )?.state;
+        const list = () =>
+          runtime.request({
+            kind: 'threads',
+            providers: ['claude'],
+            workspaceRoots: [workspaceRoot],
+          });
+        try {
+          await expect.poll(async () => (await readPids(root)).length).toBe(earlierStarts + 1);
+          process.kill((await readPids(root))[earlierStarts]!, 'SIGTERM');
+          expect((await list()).result.unavailable).toStrictEqual([
+            { provider: 'claude', workspaceRoot },
+          ]);
+          expect(await state()).toBe('unavailable');
+          await control({});
+          vi.setSystemTime(Date.now() + 4_999);
+          expect((await list()).result).toMatchObject({
+            data: [],
+            unavailable: [{ provider: 'claude', workspaceRoot }],
+          });
+          expect(await readPids(root)).toHaveLength(earlierStarts + 1);
+
+          vi.setSystemTime(Date.now() + 1);
+          for (const response of await Promise.all([list(), list()]))
+            expect(response.result).toMatchObject({ data: [{ nativeId }], unavailable: [] });
+          expect(await readPids(root)).toHaveLength(earlierStarts + 2);
+          expect(await state()).toBe('ready');
+          expect(releaseHeldDelays(300)).toBe(1);
+          await expect.poll(state).toBe('idle');
+        } finally {
+          await runtime.close();
+        }
+      });
+    },
+  );
+});
+
 test('the session-less read process closes after 5 minutes unused and opens again on the next read', async () => {
   await withClaudeRuntime(async ({ root, request }) => {
     const claudeStatus = async () => {

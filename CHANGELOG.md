@@ -1,5 +1,9 @@
 # Changelog
 
+## 13.8.2
+
+- Recover Claude session discovery and history after a failed reader startup without restarting HQ. Reads share one retry after five seconds when the previous process has stopped safely.
+
 ## 13.8.1
 
 - Release the pending slot when an ordinary Codex send definitively fails before a native turn is recorded. Explicit recovery can rejoin the same conversation in the current runtime, including from a failed slot retained by an earlier release.
