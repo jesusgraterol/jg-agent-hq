@@ -12,6 +12,7 @@ import type { IStore } from '../../store/index.js';
 
 import {
   buildProviderCapabilities,
+  CLAUDE_PERMISSION_MODES,
   MODEL_CATALOG_UNAVAILABLE,
   SUPPORTED_PROVIDER_OPERATION,
   type IAgentProviderFactory,
@@ -28,11 +29,12 @@ import { deleteTranscript } from './history/index.js';
 export const createClaudeProviderFactory = (
   store: IStore,
   additionalDirectories: string[],
+  defaultPermissionMode?: string,
 ): IAgentProviderFactory => ({
   id: 'claude',
   async create(context) {
     const reader = createClaudeProvider(store, additionalDirectories);
-    const control = createClaudeControl(additionalDirectories);
+    const control = createClaudeControl(additionalDirectories, defaultPermissionMode);
     control.setEvents(context.events);
     return {
       getControlSource: control.getControlSource,
@@ -96,14 +98,7 @@ export const createClaudeProviderFactory = (
             sessionChangeMode: 'idle-restart',
             turnChangeMode: 'live',
             outputSchemaChangeMode: 'idle-restart',
-            permissionModes: [
-              'default',
-              'acceptEdits',
-              'auto',
-              'bypassPermissions',
-              'dontAsk',
-              'plan',
-            ],
+            permissionModes: [...CLAUDE_PERMISSION_MODES],
           },
         });
       },

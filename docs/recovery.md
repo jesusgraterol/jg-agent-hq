@@ -36,6 +36,8 @@ The expanded name contract is still a breaking change for older consumers: 12.x 
 
 ## Claude connection recovery
 
+When `thread-recover` starts a Claude process, it uses the current host's `claudePermissionMode` if configured. A recovery does not replay the previous process's settings or input. Hosts that omit the mode leave it to Claude. Ordinary starts, resumes and adoptions can override the host default with an explicit session permission mode.
+
 An ordinary Claude input can await a matching echo or result for up to five minutes after stdin accepts it. Compaction and a slow pipe can leave the receipt submitted. After five minutes it becomes uncertain while the controller remains managed. The runtime retains its original action and input IDs for a late match. A preparation deadline before stdin accepts the frame instead records a failed action with no input write.
 
 When the managed-thread detail exposes `unconfirmedInputActionId`, an operator can confirm Stop for that action by sending `thread-close` with `interrupt: true` and that exact `expectedUnconfirmedActionId`. This stops the selected controller and may end work still running. A matching acknowledgement before shutdown is reserved keeps the session active and refuses Stop. Process exit must be confirmed before release. The original receipt retains its delivery evidence and earlier queue entries stay paused. Review saved history after exit before choosing which work to send.

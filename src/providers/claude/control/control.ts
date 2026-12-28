@@ -91,7 +91,10 @@ const snapshotControl = (session: IClaudeSession): IControlSnapshot | null => {
  * Owns one persistent native CLI per explicitly controlled Claude session.
  * @returns Controls whose processes outlive client connections and stop at runtime shutdown.
  */
-export const createClaudeControl = (additionalDirectories: string[] = []) => {
+export const createClaudeControl = (
+  additionalDirectories: string[] = [],
+  defaultPermissionMode?: string,
+) => {
   const sessions = new Map<string, IClaudeSession>();
   // calls running against each session, which a session never parks during
   const activeCalls = new Map<string, number>();
@@ -497,7 +500,7 @@ export const createClaudeControl = (additionalDirectories: string[] = []) => {
     const session: IClaudeSession = {
       id: nativeId,
       workspaceRoot,
-      settings: { ...settings },
+      settings: { ...settings, permissionMode: settings.permissionMode ?? defaultPermissionMode },
       scope: randomUUID(),
       isClosing: false,
       hasInput: isResume,

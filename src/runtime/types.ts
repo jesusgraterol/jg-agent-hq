@@ -7,6 +7,7 @@ import type {
   IBrowserAction,
   IBrowserReceipt,
 } from '../contracts/index.js';
+import { CLAUDE_PERMISSION_MODES } from '../providers/index.js';
 import type { IHqSnapshotInspection } from '../snapshots/index.js';
 import type { IStorageDescriptor, IStorageMaintenanceOperation } from '../storage/index.js';
 import type { IAsyncInputListener } from './async-inputs/index.js';
@@ -19,6 +20,8 @@ export const AgentHqOptionsSchema = z.strictObject({
   // a command and its arguments run before `codex app-server daemon start`, such as a new scope
   codexDaemonLauncher: z.array(z.string().min(1)).min(1).max(16).optional(),
   claudeAdditionalDirectories: z.array(z.string().min(1).refine(isAbsolute)).max(128).optional(),
+  // applies to controlled Claude launches, including explicit recovery without session settings
+  claudePermissionMode: z.enum(CLAUDE_PERMISSION_MODES).optional(),
   /*
    * Runs under exclusive runtime ownership after storage opens, before providers or IPC start.
    * The host owns its connection and rollback; errors propagate unchanged through startup cleanup.

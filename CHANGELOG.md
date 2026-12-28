@@ -1,5 +1,9 @@
 # Changelog
 
+## 13.9.0
+
+- Add an optional `claudePermissionMode` host default for controlled Claude sessions. Direct recovery uses it when starting a replacement process. Explicit startup settings take precedence, and hosts that omit it retain native defaults.
+
 ## 13.8.2
 
 - Recover Claude session discovery and history after a failed reader startup without restarting HQ. Reads share one retry after five seconds when the previous process has stopped safely.

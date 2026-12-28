@@ -103,7 +103,11 @@ export const createAgentHq = async (options: IAgentHqOptions): Promise<IAgentHq>
     registry = createProviderRegistry(
       [
         createCodexProviderFactory(codexExtraSkillRoots, parsed.data.codexDaemonLauncher ?? []),
-        createClaudeProviderFactory(store, claudeAdditionalDirectories),
+        createClaudeProviderFactory(
+          store,
+          claudeAdditionalDirectories,
+          parsed.data.claudePermissionMode,
+        ),
       ],
       allowedRoots,
       ownership.epoch,
