@@ -8,6 +8,16 @@ import {
   type IProviderId,
 } from '../contracts/index.js';
 
+// Claude modes accepted at host startup and advertised by the provider
+export const CLAUDE_PERMISSION_MODES = [
+  'default',
+  'acceptEdits',
+  'auto',
+  'bypassPermissions',
+  'dontAsk',
+  'plan',
+] as const;
+
 // current input support is described by the same schema that admits HQ commands
 export const PROVIDER_INPUT_SCHEMA = ProviderCapabilitySetSchema.shape.inputSchema
   .unwrap()

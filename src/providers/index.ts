@@ -23,6 +23,7 @@ export type {
   IAgentProviderOutcome,
 } from './types.js';
 export {
+  CLAUDE_PERMISSION_MODES,
   MODEL_CATALOG_UNAVAILABLE,
   PROVIDER_OPERATIONS,
   SUPPORTED_PROVIDER_OPERATION,

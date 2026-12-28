@@ -8,6 +8,7 @@ import { setTimeout as wait } from 'node:timers/promises';
 import { signHmac } from 'jg-crypto';
 import { expectToRejectCode } from 'jg-exception/testing';
 import { hasErrorCode } from 'jg-exception';
+import { createAgentHq } from 'jg-agent-hq';
 import type { IActionCommand, IActionEnvelope, IManagedThread } from 'jg-agent-hq/contracts';
 import { expect, test, vi } from 'vitest';
 import { z } from 'zod';
@@ -834,6 +835,70 @@ test('Claude question replies are scope-checked, acknowledged by matching tool r
     );
     expect(bytes.includes(Buffer.from('Which color?'))).toBe(false);
     expect(bytes.includes(Buffer.from(answerText))).toBe(false);
+  });
+});
+
+test('direct Claude recovery inherits the host permission mode and respects explicit startup settings', async () => {
+  await withClaudeRuntime(async (fixture) => {
+    const original = await actions(fixture);
+    const { thread } = await original.create();
+    const input = await original.message(thread.id);
+    await original.until(
+      () => original.receipt(input.id),
+      (entry) => entry.completion === 'completed',
+    );
+    await fixture.runtime.close();
+    // reproduce the retained identity of a controller that did not shut down cleanly
+    const database = new DatabaseSync(join(fixture.stateRoot, 'hq.sqlite'));
+    try {
+      database
+        .prepare(
+          "UPDATE agent_hq_thread SET runtime_epoch = ?, ownership = 'uncertain', state = 'unknown' WHERE id = ?",
+        )
+        .run(original.status.result.runtimeEpoch, thread.id);
+    } finally {
+      database.close();
+    }
+    const runtime = await createAgentHq({
+      stateRoot: fixture.stateRoot,
+      allowedRoots: [fixture.workspaceRoot],
+      claudePermissionMode: 'auto',
+    });
+    try {
+      const api = await actions(fixture);
+      const recover = api.envelope({
+        kind: 'thread-recover',
+        threadId: thread.id,
+        recovery: { kind: 'resume' },
+        operatorConfirmation: 'The previous controller has exited',
+      });
+      await api.submit(recover);
+      await api.settled(recover.id);
+      expect(await writtenInputs(api)).toHaveLength(1);
+      expect(await api.thread(thread.id)).toMatchObject({
+        nativeId: thread.nativeId,
+        state: 'idle',
+      });
+      const planned = api.envelope({
+        kind: 'thread-create',
+        provider: 'claude',
+        workspaceRoot: fixture.workspaceRoot,
+        name: 'planned-session',
+        settings: { permissionMode: 'plan' },
+      });
+      await api.submit(planned);
+      await api.settled(planned.id);
+      const starts = await readStarts(fixture);
+      expect(starts).toHaveLength(3);
+      expect(starts[1]!.args).toContain('--resume');
+      expect(
+        starts.map(({ args }) =>
+          args.filter((_, index) => args[index - 1] === '--permission-mode'),
+        ),
+      ).toStrictEqual([[], ['auto'], ['plan']]);
+    } finally {
+      await runtime.close();
+    }
   });
 });
 
