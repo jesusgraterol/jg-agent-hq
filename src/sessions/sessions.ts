@@ -86,6 +86,15 @@ export const readNativeHistory = async (
     if (!recorded) throw error;
     return { kind: 'thread', result: recorded };
   }
+  if (command.kind === 'item-detail' && response.kind === 'item-detail' && response.result) {
+    const { item, blockIndex } = response.result;
+    if (
+      item.turnId !== command.turnId ||
+      item.nativeId !== command.nativeItemId ||
+      blockIndex !== command.blockIndex
+    )
+      return { kind: 'item-detail', result: null };
+  }
   if (response.kind === 'thread') {
     if (
       (await resolveWorkspaceTarget(response.result.workspaceRoot, allowedRoots)) !== workspaceRoot

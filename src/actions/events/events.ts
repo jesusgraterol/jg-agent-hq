@@ -600,9 +600,7 @@ export const createEvents = (
     // a live item stays in the window, which keeps one entry per item, and never reaches the store
     item(provider, nativeId, item, isComplete, replacedIds, source) {
       if (!controlled.has(key(provider, nativeId))) return;
-      for (const replacedId of replacedIds ?? [])
-        live.replace(key(provider, nativeId), item.turnId, replacedId);
-      live.put(key(provider, nativeId), item, isComplete);
+      live.put(key(provider, nativeId), item, isComplete, replacedIds);
       if (isComplete && item.asyncInput) observeAsyncInput(provider, nativeId, item, source);
     },
     gap(provider, nativeId, source) {

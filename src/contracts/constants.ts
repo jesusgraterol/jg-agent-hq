@@ -35,6 +35,8 @@ export const ACTION_PHASES = [
 
 // the most text one history item carries, in UTF-16 code units
 export const MAX_ITEM_TEXT_LENGTH = 65_536;
+// activity rows show only a short label, display command and output preview
+export const MAX_ACTIVITY_TEXT_LENGTH = 256;
 
 // the most images one item's detail lists, and the largest one HQ returns, in bytes
 export const MAX_ITEM_IMAGES = 64;

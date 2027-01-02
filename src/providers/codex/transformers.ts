@@ -9,6 +9,7 @@ import {
   AsyncInputSchema,
   MAX_ITEM_IMAGES,
   MAX_ITEM_TEXT_LENGTH,
+  type IActivity,
   type IHistoryFile,
   type IHistoryItem,
   type IAsyncInput,
@@ -23,6 +24,8 @@ import {
   countLines,
   describeBase64Image,
   keepTextEnd,
+  toActivity,
+  textPrefix,
   toWholeFileDiff,
 } from '../../sessions/index.js';
 import { nativeProvenance } from '../../sessions/evidence/index.js';
@@ -120,7 +123,7 @@ const TextPartsSchema = z.object({
     )
     .max(128),
 });
-const MessageSchema = z.object({ text: z.string() });
+const MessageSchema = z.object({ text: z.string(), phase: z.string().nullish() });
 
 // Codex serializes absent suggested choices as null; the public contract omits them.
 const NativeAsyncQuestionSchema = AsyncQuestionSchema.extend({
@@ -142,9 +145,20 @@ const toAsyncInput = (item: INativeItem['item']): IAsyncInput | undefined => {
     ? input.data
     : { delivery: 'async', state: 'unavailable', reason: 'too-large' };
 };
-const StatusSchema = z.object({ status: z.string() });
+const WebSearchSchema = z.object({ query: z.string() });
+const StatusSchema = z.object({
+  status: z.string(),
+  durationMs: z.number().int().nonnegative().nullish(),
+});
+const ActionSchema = z.object({
+  type: z.string(),
+  name: z.string().nullish(),
+  path: z.string().max(4096).nullish(),
+});
+const TitleSchema = z.object({ title: z.string().trim().min(1).max(256) });
 const CommandSchema = z.object({
   command: z.string(),
+  commandActions: z.array(ActionSchema).nullish().catch(undefined),
   aggregatedOutput: z.string().nullable().optional(),
 });
 const ChangesSchema = z.object({
@@ -160,6 +174,7 @@ const ChangesSchema = z.object({
 });
 const ToolSchema = z.object({
   tool: z.string(),
+  title: z.string().trim().min(1).max(256).nullish().catch(undefined),
   server: z.string().optional(),
   status: z.string(),
   arguments: z.unknown(),
@@ -186,25 +201,86 @@ const toHistoryFile = (change: z.infer<typeof ChangesSchema>['changes'][number])
   };
 };
 
+/** Unwraps one quoted POSIX shell script. Leave interpolation and extra arguments alone. */
+const displayCommand = (raw: string): string => {
+  const wrapped =
+    /^(?:\/(?:usr\/)?bin\/)?(?:bash|sh|zsh) -l?c (?:'((?:[^']|'\\'')*)'|"([^"$`\\]*)")$/.exec(raw);
+  const script = wrapped ? (wrapped[1]?.replaceAll("'\\''", "'") ?? wrapped[2]!) : raw;
+  // remove a single directory prefix only when what follows is a simple command
+  const cd = /^cd (?:-- )?(?:[./\w~-]+|'[^'\n]+'|"[^"\\$`\n]+") && ([^;&|\n]+)$/.exec(script);
+  return cd?.[1] ?? script;
+};
+
+/** Uses action metadata only when a single action describes the entire command. */
+const commandLabel = (
+  command: z.infer<typeof CommandSchema>,
+): Pick<IActivity, 'kind' | 'label' | 'command' | 'path'> => {
+  const display = displayCommand(command.command);
+  const action = command.commandActions?.length === 1 ? command.commandActions[0] : undefined;
+  const path = action?.path ?? null;
+  if (action?.type === 'read' && (action.name || path))
+    return { kind: 'read', label: 'Read ' + (action.name || path), command: display, path };
+  if (action?.type === 'listFiles')
+    return { kind: 'read', label: path ? 'List ' + path : 'List files', command: display, path };
+  if (action?.type === 'search')
+    return {
+      kind: 'search',
+      label: path ? 'Search ' + path : 'Search files',
+      command: display,
+      path,
+    };
+  return { kind: 'command', label: 'Run command', command: display, path: null };
+};
+
 /**
- * Presents one native item as the CLI shows it, shared by history pages, live items and evidence.
- * Outcome and files come from the full item, before the text is cut. Native lifecycle times are
- * already milliseconds: operator input prefers its start, other items their completion. A
- * missing preferred time uses the other item time; absent item times never use a turn's time.
- * @returns The item, or null for reasoning, which the CLI leaves out of history.
+ * Shares one projection across history and live reads. Only session evidence needs a full text
+ * representation of the record, including tool bodies.
+ * @returns The item, or null for private reasoning.
  * @throws
  * - JG_AGENT_HQ_CODEX_FAILED: The Codex integration failed
  */
 export const toHistoryItem = (
   { turnId, item, startedAtMs, completedAtMs }: INativeItem,
   fullBody = false,
+  isStarting = false,
 ): IHistoryItem | null => {
   let kind: IHistoryItem['kind'] = 'unsupported';
   let text = '';
-  // the text part a user message's input sent first, which links it to the action that sent it
+  let phase: IHistoryItem['phase'] = null;
   let inputText: string | null = null;
-  let files: IHistoryFile[] = [];
-  let outcome: IHistoryItem['outcome'] = null;
+  const startedAt = startedAtMs ?? item.startedAtMs ?? null;
+  const completedAt = completedAtMs ?? item.completedAtMs ?? null;
+  const parts: IActivity[] = [];
+  const step = (
+    fields: Pick<IActivity, 'kind' | 'label'> &
+      Partial<Pick<IActivity, 'command' | 'path' | 'preview' | 'files'>>,
+  ) => {
+    const native =
+      item.type === 'webSearch' || item.type === 'imageView'
+        ? null
+        : parseNative(StatusSchema, item);
+    const outcome =
+      native?.status === 'completed'
+        ? 'succeeded'
+        : native?.status === 'failed' || native?.status === 'declined'
+          ? 'failed'
+          : null;
+    parts.push(
+      toActivity({
+        role: 'step',
+        blockIndex: 0,
+        startedAt,
+        durationMs:
+          native?.durationMs ??
+          (startedAt !== null && completedAt !== null && completedAt >= startedAt
+            ? completedAt - startedAt
+            : null),
+        status: isStarting || native?.status === 'inProgress' ? 'running' : 'completed',
+        outcome,
+        ...fields,
+      }),
+    );
+  };
   switch (item.type) {
     case 'reasoning':
       return null;
@@ -216,10 +292,13 @@ export const toHistoryItem = (
       inputText = first && 'text' in first ? first.text : null;
       break;
     }
-    case 'agentMessage':
+    case 'agentMessage': {
       kind = 'agent-message';
-      text = parseNative(MessageSchema, item).text;
+      const message = parseNative(MessageSchema, item);
+      text = message.text;
+      if (message.phase === 'commentary' || message.phase === 'final_answer') phase = message.phase;
       break;
+    }
     case 'contextCompaction':
       // Codex records no summary of what it compacted
       kind = 'notice';
@@ -227,49 +306,62 @@ export const toHistoryItem = (
     case 'commandExecution': {
       kind = 'command';
       const command = parseNative(CommandSchema, item);
-      text = `${command.command}\n${command.aggregatedOutput ?? ''}`;
+
+      step({ ...commandLabel(command), preview: command.aggregatedOutput ?? '' });
+      if (fullBody) text = `${command.command}\n${command.aggregatedOutput ?? ''}`;
       break;
     }
     case 'mcpToolCall':
     case 'dynamicToolCall': {
       kind = 'tool';
       const tool = parseNative(ToolSchema, item);
-      text = `${tool.server ? tool.server + '/' : ''}${tool.tool} (${tool.status})\n${JSON.stringify(tool.arguments)}\n${JSON.stringify(tool.result ?? tool.contentItems ?? tool.error ?? null)}`;
+      const name = tool.server ? tool.server + '/' + tool.tool : tool.tool;
+      const result = tool.result ?? tool.contentItems ?? tool.error;
+      const body = result == null ? '' : JSON.stringify(result);
+      step({
+        kind: 'tool',
+        label: tool.title ?? TitleSchema.safeParse(tool.arguments).data?.title ?? name,
+        preview: body,
+      });
+      if (fullBody)
+        text = `${name} (${tool.status})\n${JSON.stringify(tool.arguments)}\n${body || 'null'}`;
       break;
     }
-    case 'webSearch':
+    case 'webSearch': {
       kind = 'tool';
-      text = parseNative(z.object({ query: z.string() }), item).query;
+      const { query } = parseNative(WebSearchSchema, item);
+      step({ kind: 'search', label: 'Search the web', preview: query });
+      if (fullBody) text = query;
       break;
-    case 'imageView':
+    }
+    case 'imageView': {
       kind = 'tool';
-      text = parseNative(z.object({ path: z.string() }), item).path;
+      const { path } = parseNative(z.object({ path: z.string() }), item);
+      step({
+        kind: 'read',
+        label: 'View image',
+        path: path.length <= 4096 ? path : null,
+        preview: path,
+      });
+      if (fullBody) text = path;
       break;
+    }
     case 'fileChange': {
       kind = 'file-change';
       const { changes } = parseNative(ChangesSchema, item);
-      text = changes.map((change) => `${change.path}\n${change.diff}`).join('\n');
-      files = changes.map(toHistoryFile);
+      const files = changes.map(toHistoryFile);
+      step({
+        kind: 'edit',
+        label: files.length === 1 ? 'Edit ' + files[0]!.path : 'Edit files',
+        files,
+        path: files.length === 1 ? files[0]!.path : null,
+        preview: changes[0]?.diff ?? '',
+      });
+      if (fullBody) text = changes.map((change) => `${change.path}\n${change.diff}`).join('\n');
       break;
     }
   }
-  if (
-    item.type === 'commandExecution' ||
-    item.type === 'fileChange' ||
-    item.type === 'mcpToolCall' ||
-    item.type === 'dynamicToolCall'
-  ) {
-    const { status } = parseNative(StatusSchema, item);
-    outcome =
-      status === 'completed'
-        ? 'succeeded'
-        : status === 'failed' || status === 'declined'
-          ? 'failed'
-          : null;
-  }
-  let end = fullBody ? text.length : Math.min(text.length, MAX_ITEM_TEXT_LENGTH);
-  const last = text.charCodeAt(end - 1);
-  if (end < text.length && last >= 0xd800 && last <= 0xdbff) end -= 1;
+  const body = fullBody ? text : textPrefix(text, MAX_ITEM_TEXT_LENGTH);
   const asyncInput = toAsyncInput(item);
   return parseNative(HistoryItemSchema, {
     nativeId: item.id,
@@ -281,17 +373,13 @@ export const toHistoryItem = (
       kind === 'user-message' && typeof item.clientId === 'string' ? item.clientId : null,
       inputText,
     ),
-    text: text.slice(0, end),
-    isTruncated: end < text.length,
+    text: body,
+    isTruncated: body.length < text.length,
     ...(asyncInput ? { asyncInput } : {}),
-    // a Codex item holds its call and its result together
-    callId: null,
-    outcome,
-    files,
+    phase,
+    parts,
     createdAt:
-      item.type === 'userMessage'
-        ? (startedAtMs ?? item.startedAtMs ?? completedAtMs ?? item.completedAtMs ?? null)
-        : (completedAtMs ?? item.completedAtMs ?? startedAtMs ?? item.startedAtMs ?? null),
+      item.type === 'userMessage' ? (startedAt ?? completedAt) : (completedAt ?? startedAt),
   });
 };
 
@@ -373,8 +461,17 @@ export const toImageSources = ({
  * @throws
  * - JG_AGENT_HQ_CODEX_FAILED: The Codex integration failed
  */
-export const toItemDetail = ({ item }: INativeItem): Omit<IItemDetail, 'item'> => {
-  const detail: Omit<IItemDetail, 'item'> = { command: null, tool: null, files: [], images: [] };
+export const toItemDetail = (
+  { item }: INativeItem,
+  blockIndex?: number,
+): Omit<IItemDetail, 'item'> => {
+  const detail: Omit<IItemDetail, 'item'> = {
+    ...(blockIndex === undefined ? {} : { blockIndex }),
+    command: null,
+    tool: null,
+    files: [],
+    images: [],
+  };
   switch (item.type) {
     case 'commandExecution': {
       const command = parseNative(CommandDetailSchema, item);
@@ -409,6 +506,9 @@ export const toItemDetail = ({ item }: INativeItem): Omit<IItemDetail, 'item'> =
       );
       break;
     }
+    case 'webSearch':
+      detail.tool = toToolDetail(null, item.type, parseNative(WebSearchSchema, item), undefined);
+      break;
     case 'fileChange':
       detail.files = parseNative(ChangesSchema, item).changes.map((change) => ({
         ...toHistoryFile(change),

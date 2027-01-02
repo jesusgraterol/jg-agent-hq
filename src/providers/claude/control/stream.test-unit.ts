@@ -95,6 +95,39 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
+test('parallel tools retain their stream indices and replace only the matching preview', () => {
+  const session = createSession();
+  clearTimeout(session.input!.timer);
+  const { events, items } = createEvents();
+  const receive = (frame: unknown) => receiveClaudeMessage(session, frame, events);
+  receive(streamEvent({ type: 'message_start', message: { id: 'api' } }));
+  const call = (id: string) => ({ type: 'tool_use', name: 'Bash', id, input: { command: 'ls' } });
+  for (const [index, id] of [
+    [2, 'a'],
+    [3, 'b'],
+  ] as const)
+    receive(streamEvent({ type: 'content_block_start', index, content_block: call(id) }));
+  for (const id of ['b', 'a'])
+    receive({
+      type: 'assistant',
+      session_id: 'session',
+      uuid: 'record-' + id,
+      message: { id: 'api', role: 'assistant', content: [call(id)] },
+    });
+  expect(items.map(({ replacedIds }) => replacedIds)).toStrictEqual([
+    undefined,
+    undefined,
+    ['live:input:api:3'],
+    ['live:input:api:2'],
+  ]);
+  expect(items.map(({ item }) => item.parts)).toMatchObject([
+    [{ blockIndex: 2, callId: 'a' }],
+    [{ blockIndex: 3, callId: 'b' }],
+    [{ blockIndex: 0, callId: 'b' }],
+    [{ blockIndex: 0, callId: 'a' }],
+  ]);
+});
+
 test('live frames and previews present what history will: thinking and notifications left out, edits as file changes', () => {
   const session = createSession();
   const { events, items } = createEvents();
@@ -175,15 +208,19 @@ test('live frames and previews present what history will: thinking and notificat
     message: { role: 'user', content: '<task-notification>\n</task-notification>' },
   });
   expect(
-    items.map(({ item, isComplete, replacedIds }) => ({
-      nativeId: item.nativeId,
-      kind: item.kind,
-      callId: item.callId,
-      outcome: item.outcome,
-      files: item.files,
-      isComplete,
-      replacedIds,
-    })),
+    items.map(({ item, isComplete, replacedIds }) => {
+      const [part] = item.parts;
+      if (!part || part.kind === 'text') throw new Error('missing step');
+      return {
+        nativeId: item.nativeId,
+        kind: item.kind,
+        callId: part.callId,
+        outcome: part.outcome,
+        files: part.files,
+        isComplete,
+        replacedIds,
+      };
+    }),
   ).toStrictEqual([
     {
       nativeId: 'live:input:api-edit:0',

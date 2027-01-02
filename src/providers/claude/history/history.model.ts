@@ -40,7 +40,6 @@ import {
   type IRecord,
 } from './types.js';
 import {
-  isClaudeAnswer,
   isClaudeCallFor,
   isClaudeRecordCwd,
   isClaudeWorkspaceCwd,
@@ -60,7 +59,7 @@ const itemCursors = createRequestCursors(EntrySeekSchema);
 const THREAD_CURSOR = /^(\d{1,16}):(.+)$/;
 
 // identifies the path and record interpretation used by persisted projection entries
-const HISTORY_PROJECTION_VERSION = 12;
+const HISTORY_PROJECTION_VERSION = 13;
 // the transcripts whose continuing session is remembered, oldest dropped first
 const MAX_CONTINUED_ANSWERS = 1_024;
 // one record, such as a tool result holding images
@@ -354,6 +353,8 @@ export class ClaudeHistoryModel {
         // the index stores only records the CLI shows, so a dropped one means it no longer matches
         const item = toClaudeItem(record, entry.turn_id) ?? this.__unavailable();
         const itemSize = Buffer.byteLength(JSON.stringify(item));
+        // an oversized first record must not return an empty page with the same cursor
+        if (itemSize > MAX_PAGE_BYTES && items.length === 0) this.__unavailable();
         if (size + itemSize > MAX_PAGE_BYTES) break;
         size += itemSize;
         lastOffset = entry.byte_offset;
@@ -395,8 +396,14 @@ export class ClaudeHistoryModel {
         this.__unavailable();
       const record = this.__readEntry(fd, entry, root);
       const item = toClaudeItem(record, entry.turn_id) ?? this.__unavailable();
+      const activity = item.parts.find((part) => part.blockIndex === command.blockIndex);
+      if (
+        activity?.kind === 'text' ||
+        (!activity && (item.parts.length > 0 || command.blockIndex !== undefined))
+      )
+        return null;
       let call: IRecord | null = null;
-      if (isClaudeAnswer(record, item)) {
+      if (activity?.role === 'result' && activity.callId !== null) {
         let parent = entry.parent_uuid;
         let budget = MAX_CALL_SEARCH_BYTES;
         for (let step = 0; parent !== null && step < MAX_CALL_DISTANCE; step += 1) {
@@ -405,14 +412,17 @@ export class ClaudeHistoryModel {
             break;
           budget -= ancestor.byte_length;
           const candidate = this.__readEntry(fd, ancestor, root);
-          if (isClaudeCallFor(candidate, item)) {
+          if (ancestor.is_visible === 1 && isClaudeCallFor(candidate, activity)) {
             call = candidate;
             break;
           }
           parent = ancestor.parent_uuid;
         }
       }
-      return { item, ...toClaudeDetail(record, call) };
+      return {
+        item: activity ? { ...item, parts: [activity] } : item,
+        ...toClaudeDetail(record, call, activity),
+      };
     } finally {
       closeSync(fd);
     }

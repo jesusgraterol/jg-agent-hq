@@ -145,6 +145,7 @@ export const createCodexProviderFactory = (
             command.nativeId,
             command.turnId,
             command.nativeItemId,
+            command.blockIndex,
           ),
         };
       if (command.kind === 'item-image')

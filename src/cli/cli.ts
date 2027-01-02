@@ -22,6 +22,7 @@ const main = async (): Promise<void> => {
       'native-id': { type: 'string' },
       'turn-id': { type: 'string' },
       'native-item-id': { type: 'string' },
+      'block-index': { type: 'string' },
       index: { type: 'string' },
       'text-limit': { type: 'string' },
       'evidence-kind': { type: 'string', multiple: true },
@@ -43,7 +44,7 @@ const main = async (): Promise<void> => {
   const [kind] = positionals;
   if (values.help || !kind || kind === 'help') {
     process.stdout.write(
-      'jg-agent-hq serve|status|stop|capabilities|threads|thread|items|item-detail|item-image|session-evidence|usage|models|configuration|suggest-thread-name|skills|session-states|active-sessions|observation-pace|locks|request --state-root <path> [--provider <codex|claude>] [--workspace-root <path>] [--native-id <id>] [--limit <1..128>] [--cursor <cursor>] [--topic <topic>] [--thread-id <id>] [--after-sequence <sequence>]\nsession-states also accepts --wait-ms <1..30000>, which waits for a transition after --after-sequence.\nserve accepts repeated --codex-extra-skill-root and --claude-additional-directory.\nthreads lists sessions across repeated --workspace-root and --provider, both providers by default, and accepts --search and --exclude-continued.\nsession-evidence accepts --native-item-id and repeated --evidence-kind.\nitems reads newest first and accepts --text-limit <1..65536>, and --native-item-id with --turn-id for one item.\nitem-detail reads the detail of one item and takes --native-item-id and --turn-id.\nitem-image reads one image of an item and also takes --index <0..63>.\nobservation-pace takes --pace <live|background>.\nlocks lists the jg-locks locks on this machine with their holders; the runtime never takes them.\nrequest reads one validated request command as JSON from stdin, such as action-wait.\n',
+      'jg-agent-hq serve|status|stop|capabilities|threads|thread|items|item-detail|item-image|session-evidence|usage|models|configuration|suggest-thread-name|skills|session-states|active-sessions|observation-pace|locks|request --state-root <path> [--provider <codex|claude>] [--workspace-root <path>] [--native-id <id>] [--limit <1..128>] [--cursor <cursor>] [--topic <topic>] [--thread-id <id>] [--after-sequence <sequence>]\nsession-states also accepts --wait-ms <1..30000>, which waits for a transition after --after-sequence.\nserve accepts repeated --codex-extra-skill-root and --claude-additional-directory.\nthreads lists sessions across repeated --workspace-root and --provider, both providers by default, and accepts --search and --exclude-continued.\nsession-evidence accepts --native-item-id and repeated --evidence-kind.\nitems reads newest first and accepts --text-limit <1..65536>, and --native-item-id with --turn-id for one item.\nitem-detail takes --native-item-id and --turn-id, plus --block-index for a step.\nitem-image reads one image of an item and also takes --index <0..63>.\nobservation-pace takes --pace <live|background>.\nlocks lists the jg-locks locks on this machine with their holders; the runtime never takes them.\nrequest reads one validated request command as JSON from stdin, such as action-wait.\n',
     );
     return;
   }
@@ -51,6 +52,9 @@ const main = async (): Promise<void> => {
     throw HQ_ERRORS.create('requestInvalid', { data: { kind: 'invalid-request' } });
   const stateRoot = resolve(values['state-root']);
   const roots = (values['workspace-root'] ?? []).map((root) => resolve(root));
+  const blockIndex = values['block-index'];
+  if (blockIndex !== undefined && (kind !== 'item-detail' || !/^\d+$/.test(blockIndex)))
+    throw HQ_ERRORS.create('requestInvalid', { data: { kind: 'invalid-request' } });
   if (kind === 'request') {
     if (Object.keys(values).some((key) => key !== 'state-root'))
       throw HQ_ERRORS.create('requestInvalid', { data: { kind: 'invalid-request' } });
@@ -230,6 +234,7 @@ const main = async (): Promise<void> => {
       ['nativeId', values['native-id']],
       ['turnId', values['turn-id']],
       ['nativeItemId', values['native-item-id']],
+      ['blockIndex', blockIndex === undefined ? undefined : Number(blockIndex)],
       ['index', values.index === undefined ? undefined : Number(values.index)],
       ['textLimit', values['text-limit'] === undefined ? undefined : Number(values['text-limit'])],
       ['kinds', values['evidence-kind']],

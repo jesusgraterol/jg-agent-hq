@@ -6,6 +6,27 @@ import {
 } from 'jg-agent-hq/contracts';
 import { expect, test } from 'vitest';
 
+test.each([
+  [0, true],
+  [4, true],
+  [-1, false],
+  [0.5, false],
+  ['0', false],
+  [null, false],
+] as const)('item-detail index %s -> %s', (blockIndex, accepted) => {
+  expect(
+    HqRequestSchema.safeParse({
+      kind: 'item-detail',
+      provider: 'claude',
+      workspaceRoot: '/workspace',
+      nativeId: 'thread',
+      turnId: 'turn',
+      nativeItemId: 'record',
+      blockIndex,
+    }).success,
+  ).toBe(accepted);
+});
+
 const minimal: IUsageSnapshot = {
   provider: 'codex',
   source: 'native',

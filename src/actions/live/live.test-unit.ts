@@ -1,5 +1,6 @@
 import { expect, test } from 'vitest';
 
+import { toActivity } from '../../sessions/index.js';
 import { LiveItems } from './index.js';
 import { nativeProvenance } from '../../sessions/evidence/index.js';
 
@@ -10,9 +11,8 @@ const item = {
   nativeType: 'agentMessage',
   text: 'hello',
   isTruncated: false,
-  callId: null,
-  outcome: null,
-  files: [],
+  phase: null,
+  parts: [],
   provenance: nativeProvenance('agent-message'),
   createdAt: null,
 };
@@ -51,7 +51,26 @@ test.each([
   '%s %s (%s) reconciles output UUIDs across saved turn groupings only for Claude',
   (provider, kind, nativeType, outcome) => {
     const live = new LiveItems();
-    const output = { ...item, kind, nativeType, outcome };
+    const output = {
+      ...item,
+      kind,
+      nativeType,
+      text: kind === 'agent-message' ? item.text : '',
+      parts:
+        kind === 'agent-message'
+          ? []
+          : [
+              toActivity({
+                kind: 'tool',
+                label: 'Read',
+                blockIndex: 0,
+                callId: 'tool',
+                role: outcome ? 'result' : 'call',
+                status: outcome ? 'completed' : 'running',
+                outcome,
+              }),
+            ],
+    };
     live.put('thread', output, true);
     live.put('other-thread', output, true);
     const before = live.read('thread');
@@ -154,21 +173,66 @@ test('provenance invalidation revises only a retained window with an identifiabl
   expect(live.read('other-thread', other.revision).unchanged).toBe(true);
 });
 
+const commandStep = toActivity({
+  kind: 'command',
+  role: 'step',
+  status: 'completed',
+  blockIndex: 0,
+  command: 'pnpm test',
+  label: 'Run command',
+  preview: 'passed',
+  outcome: 'succeeded',
+});
+
+test('a different Claude call, block position or result cannot flush a parallel sibling', () => {
+  const live = new LiveItems();
+  const first = { ...commandStep, role: 'result' as const, callId: 'first' };
+  const second = { ...first, blockIndex: 1, callId: 'second', outcome: 'failed' as const };
+  const output = {
+    ...item,
+    kind: 'tool' as const,
+    nativeType: 'tool-result',
+    text: '',
+    parts: [first, second],
+  };
+  live.put('thread', output, true);
+  const saved = { ...output, turnId: 'saved' };
+  for (const changed of [{ callId: 'first' }, { blockIndex: 3 }, { outcome: first.outcome }]) {
+    live.reconcile('claude', 'thread', [{ ...saved, parts: [first, { ...second, ...changed }] }]);
+    expect(live.read('thread').data).toStrictEqual([{ ...output, state: 'awaiting-flush' }]);
+  }
+  live.reconcile('claude', 'thread', [saved]);
+  expect(live.read('thread').data).toStrictEqual([]);
+});
+
 test('a finished command whose saved output the provider shortened is no longer awaiting flush', () => {
   const live = new LiveItems();
   const command = {
     ...item,
     kind: 'command' as const,
     nativeType: 'commandExecution',
-    text: `/bin/bash -lc 'cat README.md'\n${'line\n'.repeat(64)}`,
-    outcome: 'succeeded' as const,
+    text: '',
+    parts: [
+      {
+        ...commandStep,
+        command: 'cat README.md',
+        preview: 'line\n'.repeat(50),
+        isPreviewCut: true,
+      },
+    ],
   };
   live.open('thread');
   live.put('thread', command, true);
   live.reconcile('codex', 'thread', [
     {
       ...command,
-      text: "/bin/bash -lc 'cat README.md'\nline\n... command output truncated for persistence ...\nline\n",
+      parts: [
+        {
+          ...command.parts[0]!,
+          preview: 'line\n... command output truncated for persistence ...\nline\n',
+          isPreviewCut: false,
+        },
+      ],
     },
   ]);
   expect(live.read('thread').data).toStrictEqual([]);
@@ -183,12 +247,14 @@ test.each([
     ...item,
     kind: 'command' as const,
     nativeType: 'commandExecution',
-    text: "/bin/bash -lc 'pnpm test'\npassed",
-    outcome: 'succeeded' as const,
+    text: '',
+    parts: [commandStep],
   };
   live.open('thread');
   live.put('thread', command, true);
-  live.reconcile('codex', 'thread', [{ ...command, text: "/bin/bash -lc 'pnpm test'\n", outcome }]);
+  live.reconcile('codex', 'thread', [
+    { ...command, parts: [{ ...commandStep, preview: '', outcome }] },
+  ]);
   expect(live.read('thread').data).toStrictEqual([{ ...command, state: 'awaiting-flush' }]);
 });
 

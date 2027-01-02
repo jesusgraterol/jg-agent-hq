@@ -94,7 +94,7 @@ export type IClaudeSession = {
   // read from Claude's start and turn results, and kept while the session is parked
   fastMode?: IClaudeFastMode;
   apiMessageId?: string;
-  previews: Map<number, { id: string; type: string }>;
+  previews: Map<number, { id: string; type: string; callId?: string }>;
   // what an idle session answers with while it has no process, until input reopens it
   parked?: { configuration: unknown; agents: unknown; permissionMode: unknown };
   // cancels the wait that parks the session after its idle period

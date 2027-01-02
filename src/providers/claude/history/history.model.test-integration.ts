@@ -901,6 +901,7 @@ test('parallel tool calls whose results finish out of order stay in the history,
       ...target,
       turnId: prompt.uuid,
       nativeItemId: first.uuid,
+      blockIndex: 0,
     });
     expect(detail.kind === 'item-detail' && detail.result?.tool).toMatchObject({
       name: 'WebSearch',
@@ -1011,10 +1012,22 @@ test('hidden native records preserve turn grouping and repeated message identiti
       first.kind === 'items' &&
         first.result.data.map((item) => [item.text, item.turnId, item.kind]),
     ).toStrictEqual([
-      ['command output', prompt.uuid, 'tool'],
+      ['', prompt.uuid, 'tool'],
       ['initial answer', prompt.uuid, 'agent-message'],
       ['prompt', prompt.uuid, 'user-message'],
     ]);
+    expect(first.result.data[0]).toMatchObject({
+      nativeId: tool.uuid,
+      parts: [
+        {
+          role: 'result',
+          blockIndex: 0,
+          callId: null,
+          preview: 'command output',
+          outcome: 'succeeded',
+        },
+      ],
+    });
     await appendFile(
       transcript(nativeId),
       JSON.stringify({ ...answer, message: { role: 'assistant', content: 'final answer' } }) + '\n',
@@ -2382,6 +2395,194 @@ test('items cut text at their text limit on a code-point boundary, and read one 
   });
 });
 
+test('Claude preserves empty and absent bodies, input escaping, image addresses and code point boundaries', async () => {
+  await withClaudeRuntime(async ({ workspaceRoot, transcript, request, runtime }) => {
+    const nativeId = randomUUID();
+    const prompt = claudeRecord(workspaceRoot, nativeId, { text: 'Check results' });
+    const command = 'echo "é"\necho "é"';
+    const input = { query: 'path\\to\\file\n"🧪"'.repeat(2) };
+    const exact = 'x'.repeat(65_534) + '😀';
+    const png = { type: 'image', source: { type: 'base64', data: 'iVBORw0KGgo=' } };
+    const bodies = [
+      undefined,
+      '',
+      exact,
+      '😀' + 'x'.repeat(65_535),
+      undefined,
+      '',
+      exact,
+      '😀' + 'x'.repeat(65_535),
+      [png],
+      [png],
+    ];
+    const calls = {
+      ...claudeRecord(workspaceRoot, nativeId, { type: 'assistant', parentUuid: prompt.uuid }),
+      message: {
+        role: 'assistant',
+        content: bodies.map((_, i) => ({
+          type: 'tool_use',
+          id: 'call-' + i,
+          name: i < 4 ? 'Bash' : 'Lookup',
+          input: i < 4 ? { command } : input,
+        })),
+      },
+    };
+    const results = {
+      ...claudeRecord(workspaceRoot, nativeId, { parentUuid: calls.uuid }),
+      message: {
+        role: 'user',
+        content: bodies.map((content, i) => ({
+          type: 'tool_result',
+          tool_use_id: 'call-' + i,
+          content,
+        })),
+      },
+    };
+    await writeFile(
+      transcript(nativeId),
+      [prompt, calls, results].map((record) => JSON.stringify(record) + '\n').join(''),
+    );
+    for (const [blockIndex, expected] of [
+      [0, { command: { command, output: null, isOutputStartCut: false } }],
+      [1, { command: { command, output: '', isOutputStartCut: false } }],
+      [2, { command: { command, output: exact, isOutputStartCut: false } }],
+      [3, { command: { command, output: 'x'.repeat(65_535), isOutputStartCut: true } }],
+      [4, { tool: { result: null, isResultStartCut: false } }],
+      [5, { tool: { result: '', isResultStartCut: false } }],
+      [6, { tool: { result: exact, isResultStartCut: false } }],
+      [7, { tool: { result: 'x'.repeat(65_535), isResultStartCut: true } }],
+      [8, { images: [{ index: 0 }] }],
+      [9, { images: [{ index: 1 }] }],
+    ] as const) {
+      const selection = {
+        kind: 'item-detail',
+        provider: 'claude',
+        workspaceRoot,
+        nativeId,
+        turnId: prompt.uuid,
+        nativeItemId: results.uuid,
+        blockIndex,
+      } as const;
+      for (const response of [await request(selection), await runtime.request(selection)])
+        expect(response.result).toMatchObject({ blockIndex, ...expected });
+      if (blockIndex === 4)
+        expect(
+          (await request({ ...selection, nativeItemId: calls.uuid })).result?.tool?.input,
+        ).toBe(JSON.stringify(input));
+    }
+  });
+});
+
+test('each original Claude block has its own detail across reverse results and a page boundary', async () => {
+  await withClaudeRuntime(async ({ workspaceRoot, transcript, request, runtime }) => {
+    const nativeId = randomUUID();
+    const prompt = claudeRecord(workspaceRoot, nativeId, { text: 'Check both' });
+    const calls = {
+      ...claudeRecord(workspaceRoot, nativeId, { type: 'assistant', parentUuid: prompt.uuid }),
+      message: {
+        role: 'assistant',
+        content: [
+          { type: 'text', text: 'Checking both commands.' },
+          { type: 'thinking', thinking: 'private' },
+          {
+            type: 'tool_use',
+            name: 'Bash',
+            id: 'a',
+            input: { command: "printf '😀\\n'", description: 'Print the sample' },
+          },
+          { type: 'text', text: 'Then run tests.' },
+          {
+            type: 'tool_use',
+            name: 'Bash',
+            id: 'b',
+            input: { command: 'pnpm test', description: 'Run tests' },
+          },
+        ],
+      },
+    };
+    const results = {
+      ...claudeRecord(workspaceRoot, nativeId, { parentUuid: calls.uuid }),
+      message: {
+        role: 'user',
+        content: [
+          { type: 'tool_result', tool_use_id: 'b', is_error: true, content: 'failed\n' },
+          { type: 'tool_result', tool_use_id: 'a', content: '😀\n' },
+        ],
+      },
+      toolUseResult: { stdout: 'not attributable', stderr: '' },
+    };
+    await writeFile(
+      transcript(nativeId),
+      [prompt, calls, results].map((record) => JSON.stringify(record) + '\n').join(''),
+    );
+    const target = { provider: 'claude', nativeId, workspaceRoot } as const;
+    const page = await request({ kind: 'items', ...target, limit: 1 });
+    expect(page.result.data).toMatchObject([
+      {
+        nativeId: results.uuid,
+        turnId: prompt.uuid,
+        text: '',
+        parts: [
+          { role: 'result', blockIndex: 0, callId: 'b', outcome: 'failed', preview: 'failed\n' },
+          { role: 'result', blockIndex: 1, callId: 'a', outcome: 'succeeded', preview: '😀\n' },
+        ],
+      },
+    ]);
+    const older = await request({
+      kind: 'items',
+      ...target,
+      limit: 1,
+      cursor: page.result.nextCursor!,
+    });
+    expect(older.result.data).toMatchObject([
+      {
+        nativeId: calls.uuid,
+        text: '',
+        parts: [
+          { kind: 'text', blockIndex: 0, text: 'Checking both commands.' },
+          { kind: 'command', blockIndex: 2, callId: 'a', label: 'Print the sample' },
+          { kind: 'text', blockIndex: 3, text: 'Then run tests.' },
+          { kind: 'command', blockIndex: 4, callId: 'b', label: 'Run tests' },
+        ],
+      },
+    ]);
+    expect(JSON.stringify(older.result.data)).not.toContain('private');
+    const select = (nativeItemId: string, blockIndex?: number, turnId = prompt.uuid) => ({
+      kind: 'item-detail' as const,
+      ...target,
+      nativeItemId,
+      turnId,
+      ...(blockIndex === undefined ? {} : { blockIndex }),
+    });
+    for (const [record, index, callId, command, output] of [
+      [calls, 2, 'a', "printf '😀\\n'", null],
+      [calls, 4, 'b', 'pnpm test', null],
+      [results, 0, 'b', 'pnpm test', 'failed\n'],
+      [results, 1, 'a', "printf '😀\\n'", '😀\n'],
+    ] as const) {
+      const selection = select(record.uuid, index);
+      const detail = (await request(selection)).result;
+      expect(detail).toMatchObject({
+        blockIndex: index,
+        command: { command, output, isOutputStartCut: false },
+        item: { nativeId: record.uuid, parts: [{ blockIndex: index, callId }] },
+      });
+      expect(detail?.item.parts).toHaveLength(1);
+      expect(await runtime.request(selection)).toMatchObject({ result: detail });
+    }
+    for (const selection of [
+      select(calls.uuid),
+      select(calls.uuid, 0),
+      select(calls.uuid, 1),
+      select(calls.uuid, 5),
+      select(results.uuid, 2),
+      select(calls.uuid, 2, results.uuid),
+      select(prompt.uuid, 0),
+    ])
+      expect((await request(selection)).result).toBeNull();
+  });
+});
+
 test('an item detail pairs each result with its call: Bash output, edits, writes, MCP tools, shell commands and images', async () => {
   await withClaudeRuntime(async ({ workspaceRoot, transcript, request }) => {
     const nativeId = randomUUID();
@@ -2472,9 +2673,11 @@ test('an item detail pairs each result with its call: Bash output, edits, writes
         ...target,
         turnId: prompt.uuid,
         nativeItemId: record.uuid,
+        ...(record === prompt ? {} : { blockIndex: 0 }),
       });
       if (response.kind !== 'item-detail' || !response.result) throw new Error('missing detail');
-      const { item, ...parts } = response.result;
+      const { item, blockIndex, ...parts } = response.result;
+      expect(blockIndex).toBe(record === prompt ? undefined : 0);
       return { nativeId: item.nativeId, ...parts };
     };
     const none = { command: null, tool: null, files: [], images: [] };
@@ -2578,6 +2781,7 @@ test('an item detail pairs each result with its call: Bash output, edits, writes
       ...target,
       turnId: prompt.uuid,
       nativeItemId: listed.uuid,
+      blockIndex: 0,
     });
     expect(read.kind === 'item-detail' && read.result?.item).toStrictEqual(
       one.kind === 'items' && one.result.data[0],
@@ -2801,15 +3005,19 @@ test('the index stores what the CLI shows: hidden thinking and notifications, pr
     const all = await request({ kind: 'items', ...target });
     if (all.kind !== 'items') throw new Error('wrong response');
     expect(
-      all.result.data.map(({ nativeId: id, turnId, kind, text, callId, outcome, files }) => ({
-        id,
-        turnId,
-        kind,
-        text,
-        callId,
-        outcome,
-        files,
-      })),
+      all.result.data.map(({ nativeId: id, turnId, kind, text, parts }) => {
+        const part = parts.find((p) => p.kind !== 'text');
+        if (part) expect(text).toBe('');
+        return {
+          id,
+          turnId,
+          kind,
+          text: part?.command ?? (part?.role === 'call' ? part.label : part?.preview) ?? text,
+          callId: part?.callId ?? null,
+          outcome: part?.outcome ?? null,
+          files: part?.files ?? [],
+        };
+      }),
     ).toStrictEqual([
       shown(interrupted, command, 'notice', '[Request interrupted by user for tool use]'),
       shown(listing, command, 'command', 'a.ts', { callId: shell.uuid }),
@@ -2823,7 +3031,7 @@ test('the index stores what the CLI shows: hidden thinking and notifications, pr
         outcome: 'succeeded',
         files: [{ path: join(workspaceRoot, 'b.ts'), added: 2, removed: 0 }],
       }),
-      shown(write, prompt, 'tool', 'Write\n{"file_path":"b.ts"}', { callId: 'toolu_write' }),
+      shown(write, prompt, 'tool', 'Write b.ts', { callId: 'toolu_write' }),
       shown(
         edited,
         prompt,
@@ -2835,7 +3043,7 @@ test('the index stores what the CLI shows: hidden thinking and notifications, pr
           files: [{ path: join(workspaceRoot, 'a.ts'), added: 1, removed: 1 }],
         },
       ),
-      shown(edit, prompt, 'tool', 'Edit\n{"file_path":"a.ts"}', { callId: 'toolu_edit' }),
+      shown(edit, prompt, 'tool', 'Edit a.ts', { callId: 'toolu_edit' }),
       shown(answer, prompt, 'agent-message', 'Looking'),
       shown(prompt, prompt, 'user-message', 'Fix the login'),
     ]);
@@ -2862,7 +3070,11 @@ test('the index stores what the CLI shows: hidden thinking and notifications, pr
       const evidence = await request({ kind: 'session-evidence', ...target, kinds: [...kinds] });
       if (evidence.kind !== 'session-evidence') throw new Error('wrong response');
       expect(evidence.result.data.map((item) => [item.reference.itemId, item.text])).toStrictEqual(
-        ids.map((id) => [id, all.result.data.find((item) => item.nativeId === id)!.text]),
+        ids.map((id) => {
+          const record = all.result.data.find((item) => item.nativeId === id)!;
+          const part = record.parts.find((p) => p.kind !== 'text');
+          return [id, part?.command ?? part?.preview ?? record.text];
+        }),
       );
     }
   });

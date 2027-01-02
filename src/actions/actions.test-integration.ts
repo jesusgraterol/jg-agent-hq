@@ -1250,12 +1250,10 @@ test('Codex live items present what history will, leaving reasoning out', async 
     const live = await fixture.request({ kind: 'live-items', threadId: thread.id });
     if (live.kind !== 'live-items') throw new Error('Missing live items');
     expect(
-      live.result.data.map(({ nativeId, kind, outcome, files }) => ({
-        nativeId,
-        kind,
-        outcome,
-        files,
-      })),
+      live.result.data.map(({ nativeId, kind, parts }) => {
+        const part = parts.find((p) => p.kind !== 'text');
+        return { nativeId, kind, outcome: part?.outcome ?? null, files: part?.files ?? [] };
+      }),
     ).toStrictEqual([
       { nativeId: 'live-1', kind: 'agent-message', outcome: null, files: [] },
       {

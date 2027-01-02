@@ -7,6 +7,8 @@ import {
   ItemImageMediaTypeSchema,
   MAX_ITEM_IMAGE_BYTES,
   MAX_ITEM_TEXT_LENGTH,
+  MAX_ACTIVITY_TEXT_LENGTH,
+  type IActivity,
   type IHistoryItem,
   type IItemImage,
   type IItemImageMediaType,
@@ -93,6 +95,36 @@ export const decodeHistoryCursor = (
 export const encodeHistoryCursor = (nativeCursor: string | null, filters: object): string | null =>
   nativeCursors.encode(nativeCursor === null ? null : { nativeCursor }, filters);
 
+/** Keeps a prefix ending at a code point boundary. */
+export const textPrefix = (text: string, limit: number): string =>
+  text.length <= limit
+    ? text
+    : text.slice(0, /[\uD800-\uDBFF]/.test(text.charAt(limit - 1)) ? limit - 1 : limit);
+
+/** Keeps only the fields needed to list a step. The original input stays in native storage. */
+export const toActivity = (
+  step: Pick<IActivity, 'kind' | 'label' | 'role' | 'status' | 'blockIndex'> &
+    Partial<Omit<IActivity, 'isPreviewCut'>>,
+): IActivity => {
+  const preview = step.preview ?? '';
+  return {
+    role: step.role,
+    kind: step.kind,
+    blockIndex: step.blockIndex,
+    status: step.status,
+    callId: step.callId ?? null,
+    outcome: step.outcome ?? null,
+    files: step.files ?? [],
+    startedAt: step.startedAt ?? null,
+    durationMs: step.durationMs ?? null,
+    label: textPrefix(step.label.trim() || 'Tool', MAX_ACTIVITY_TEXT_LENGTH),
+    command: step.command ? textPrefix(step.command, MAX_ACTIVITY_TEXT_LENGTH) : null,
+    path: step.path ?? null,
+    preview: textPrefix(preview, MAX_ACTIVITY_TEXT_LENGTH),
+    isPreviewCut: preview.length > MAX_ACTIVITY_TEXT_LENGTH,
+  };
+};
+
 /**
  * Cuts each item's text to a limit on a code-point boundary, marking the items it cut, after
  * everything that compares the persisted text, such as live-item reconciliation, has read it.
@@ -107,8 +139,7 @@ export const limitItemText = <TItem extends Pick<IHistoryItem, 'text' | 'isTrunc
 ): TItem[] =>
   items.map((item) => {
     if (item.text.length <= textLimit) return item;
-    const end = /[\uD800-\uDBFF]/.test(item.text.charAt(textLimit - 1)) ? textLimit - 1 : textLimit;
-    return { ...item, text: item.text.slice(0, end), isTruncated: true };
+    return { ...item, text: textPrefix(item.text, textLimit), isTruncated: true };
   });
 
 /**

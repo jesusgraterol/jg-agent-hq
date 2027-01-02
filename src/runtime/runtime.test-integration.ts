@@ -245,9 +245,8 @@ test('authorized native history is re-read after a delayed flush and large frame
         kind: 'agent-message',
         text: 'a'.repeat(65_536),
         isTruncated: true,
-        callId: null,
-        outcome: null,
-        files: [],
+        phase: null,
+        parts: [],
         provenance: {
           origin: 'agent',
           source: 'native-kind',
@@ -505,26 +504,31 @@ test('Codex history leaves reasoning out, presents what the CLI shows and counts
     const page = await request({ kind: 'items', ...target, textLimit: 2048 });
     if (page.kind !== 'items') throw new Error('wrong response');
     expect(
-      page.result.data.map(({ nativeId, kind, text, outcome, files }) => ({
-        nativeId,
-        kind,
-        text: text.length > 64 ? text.length : text,
-        outcome,
-        files,
-      })),
+      page.result.data.map(({ nativeId, kind, text, parts }) => {
+        const part = parts.find((p) => p.kind !== 'text');
+        const body = part?.preview ?? text;
+        if (part) expect(text).toBe('');
+        return {
+          nativeId,
+          kind,
+          text: body.length > 64 ? body.length : body,
+          outcome: part?.outcome ?? null,
+          files: part?.files ?? [],
+        };
+      }),
     ).toStrictEqual([
       { nativeId: 'cc-0', kind: 'notice', text: '', outcome: null, files: [] },
       {
         nativeId: 'f-0',
         kind: 'file-change',
-        text: 2048,
+        text: 256,
         outcome: 'succeeded',
         files: [
           { path: '/workspace/a.ts', added: 300, removed: 1 },
           { path: '/workspace/b.ts', added: 2, removed: 0 },
         ],
       },
-      { nativeId: 'c-0', kind: 'command', text: 'ls\na.ts', outcome: 'failed', files: [] },
+      { nativeId: 'c-0', kind: 'command', text: 'a.ts', outcome: 'failed', files: [] },
       { nativeId: 'i-0', kind: 'tool', text: '/workspace/screen.png', outcome: null, files: [] },
       { nativeId: 'w-0', kind: 'tool', text: 'zod strictObject', outcome: null, files: [] },
       { nativeId: 'u-0', kind: 'user-message', text: 'Fix it', outcome: null, files: [] },
@@ -547,6 +551,71 @@ test('Codex history leaves reasoning out, presents what the CLI shows and counts
       expect(evidence.result.data.map((item) => item.kind)).toStrictEqual(
         ids.map((id) => page.result.data.find((item) => item.nativeId === id)!.kind),
       );
+    }
+  });
+});
+
+test('Codex command and tool details keep native input and Unicode tails on both transports', async () => {
+  await withRuntime(async ({ request, runtime, workspaceRoot, control }) => {
+    const command = "printf 'one\\ntwo' && printf 'one\\ntwo'";
+    const argumentsText = { message: 'é\n"quoted"\\path'.repeat(2) };
+    const exact = 'x'.repeat(65_534) + '😀';
+    const cut = '😀' + 'x'.repeat(65_535);
+    const native = [
+      ...[null, '', exact, cut].map((aggregatedOutput, i) => ({
+        id: 'cmd-' + i,
+        type: 'commandExecution',
+        command,
+        status: 'completed',
+        aggregatedOutput,
+      })),
+      {
+        id: 'lookup',
+        type: 'mcpToolCall',
+        tool: 'search',
+        server: 'docs',
+        arguments: argumentsText,
+        status: 'completed',
+        result: { text: 'escaped\n"🧪"' },
+      },
+      {
+        id: 'large',
+        type: 'dynamicToolCall',
+        tool: 'fetch',
+        arguments: {},
+        status: 'completed',
+        contentItems: '😀' + 'z'.repeat(65_534),
+      },
+    ];
+    await control({ items: native.map((item) => ({ turnId: 'turn-a', item })) });
+    for (const [nativeItemId, expected] of [
+      ['cmd-0', { command: { command, output: null, isOutputStartCut: false } }],
+      ['cmd-1', { command: { command, output: '', isOutputStartCut: false } }],
+      ['cmd-2', { command: { command, output: exact, isOutputStartCut: false } }],
+      ['cmd-3', { command: { command, output: 'x'.repeat(65_535), isOutputStartCut: true } }],
+      [
+        'lookup',
+        {
+          tool: {
+            input: JSON.stringify(argumentsText),
+            result: '{"text":"escaped\\n\\"🧪\\""}',
+            isResultStartCut: false,
+          },
+        },
+      ],
+      ['large', { tool: { result: 'z'.repeat(65_534) + '"', isResultStartCut: true } }],
+    ] as const) {
+      const selection = {
+        kind: 'item-detail',
+        provider: 'codex',
+        workspaceRoot,
+        nativeId: 'thread-1023',
+        turnId: 'turn-a',
+        nativeItemId,
+        blockIndex: 0,
+      } as const;
+      for (const response of [await request(selection), await runtime.request(selection)])
+        expect(response).toMatchObject({ result: { blockIndex: 0, ...expected } });
     }
   });
 });
@@ -627,10 +696,12 @@ test('a Codex item detail reads a command, tools, file diffs and the images an i
         ...target,
         turnId: 'turn-a',
         nativeItemId,
+        ...(nativeItemId === 'u-0' ? {} : { blockIndex: 0 }),
       });
       if (response.kind !== 'item-detail') throw new Error('wrong response');
       if (!response.result) return null;
-      const { item, ...parts } = response.result;
+      const { item, blockIndex, ...parts } = response.result;
+      expect(blockIndex).toBe(nativeItemId === 'u-0' ? undefined : 0);
       return { nativeId: item.nativeId, ...parts };
     };
     const none = { command: null, tool: null, files: [], images: [] };
@@ -697,7 +768,13 @@ test('a Codex item detail reads a command, tools, file diffs and the images an i
     expect(await detail('r-0')).toBeNull();
     expect(await detail('missing')).toBeNull();
     expect(
-      await request({ kind: 'item-detail', ...target, turnId: 'turn-b', nativeItemId: 'c-0' }),
+      await request({
+        kind: 'item-detail',
+        ...target,
+        turnId: 'turn-b',
+        nativeItemId: 'c-0',
+        blockIndex: 0,
+      }),
     ).toStrictEqual({ kind: 'item-detail', result: null });
     // the item is the one an items read of that item returns
     const one = await request({ kind: 'items', ...target, turnId: 'turn-a', nativeItemId: 'c-0' });
@@ -706,7 +783,17 @@ test('a Codex item detail reads a command, tools, file diffs and the images an i
       ...target,
       turnId: 'turn-a',
       nativeItemId: 'c-0',
+      blockIndex: 0,
     });
+    for (const selection of [
+      { nativeItemId: 'c-0' },
+      { nativeItemId: 'c-0', blockIndex: 1 },
+      { nativeItemId: 'u-0', blockIndex: 0 },
+    ]) {
+      expect(
+        await request({ kind: 'item-detail', ...target, turnId: 'turn-a', ...selection }),
+      ).toStrictEqual({ kind: 'item-detail', result: null });
+    }
     expect(read.kind === 'item-detail' && read.result?.item).toStrictEqual(
       one.kind === 'items' && one.result.data[0],
     );

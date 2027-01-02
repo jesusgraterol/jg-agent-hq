@@ -19,13 +19,14 @@ const assistant = (content: unknown): IRecord => ({
 });
 const presented = (record: IRecord) => {
   const item = toClaudeItem(record, 'turn');
+  const step = item?.parts.find((part) => part.kind !== 'text');
   return (
     item && {
       kind: item.kind,
-      text: item.text,
-      callId: item.callId,
-      outcome: item.outcome,
-      files: item.files,
+      text: step?.command ?? step?.preview ?? item.text,
+      callId: step?.callId ?? null,
+      outcome: step?.outcome ?? null,
+      files: step?.files ?? [],
     }
   );
 };
@@ -131,6 +132,50 @@ test.each([
   expect(toClaudeItem(user('Fix the login', { timestamp }), 'turn')?.createdAt).toBe(createdAt);
 });
 
+test('only allowlisted tool fields label a call, including when it contains private input', () => {
+  const item = toClaudeItem(
+    assistant([
+      {
+        type: 'tool_use',
+        name: 'Bash',
+        input: { description: 'Run checks', command: 'pnpm test', extra: 'private input' },
+      },
+      {
+        type: 'tool_use',
+        name: 'Custom',
+        input: {
+          title: 'private input',
+          description: 'private input',
+          command: 'private input',
+          file_path: 'private input',
+        },
+      },
+      { type: 'tool_use', name: 'Read', input: { file_path: 'test.ts' } },
+    ]),
+    'turn',
+  );
+  expect(item?.parts).toMatchObject([
+    { label: 'Run checks', kind: 'command', command: 'pnpm test' },
+    { label: 'Custom', kind: 'tool', path: null, command: null },
+    { kind: 'read', label: 'Read test.ts', path: 'test.ts' },
+  ]);
+  expect(JSON.stringify(item)).not.toContain('private input');
+});
+
+test('mixed record evidence keeps the full text and completion state beyond the row limit', () => {
+  const text = 'a'.repeat(65_535) + '😀';
+  const record = assistant([
+    { type: 'text', text },
+    { type: 'tool_use', name: 'Read', id: 'call', input: { file_path: 'file' } },
+  ]);
+  const page = toClaudeItem(record, 'turn');
+  expect(page?.isTruncated).toBe(true);
+  expect(page?.parts[0]).toMatchObject({ kind: 'text', text: 'a'.repeat(65_535) });
+  const evidence = toClaudeItem(record, 'turn', true);
+  expect(evidence?.text).toBe(text + '\nRead\n{"file_path":"file"}');
+  expect(evidence?.isTruncated).toBe(false);
+});
+
 test('a shell input and its output are commands paired by the input UUID', () => {
   expect(
     presented({ ...user('<bash-input> git status</bash-input>'), uuid: 'shell-input' }),
@@ -165,7 +210,7 @@ test('a tool call and its result pair by the call ID, and a record of several ca
     ),
   ).toStrictEqual({
     kind: 'tool',
-    text: 'Read\n{"file_path":"example.ts"}',
+    text: '',
     callId: 'toolu_read',
     outcome: null,
     files: [],
@@ -180,13 +225,21 @@ test('a tool call and its result pair by the call ID, and a record of several ca
     files: [],
   });
   expect(
-    presented(
+    toClaudeItem(
       assistant([
         { type: 'tool_use', id: 'toolu_a', name: 'Read', input: {} },
         { type: 'tool_use', id: 'toolu_b', name: 'Grep', input: {} },
       ]),
+      'turn',
     ),
-  ).toMatchObject({ kind: 'tool', callId: null });
+  ).toMatchObject({
+    kind: 'tool',
+    text: '',
+    parts: [
+      { callId: 'toolu_a', kind: 'read', blockIndex: 0 },
+      { callId: 'toolu_b', kind: 'search', blockIndex: 1 },
+    ],
+  });
 });
 
 test.each([
@@ -295,10 +348,12 @@ test('outcome and files come from the full record before the text is cut', () =>
     }),
     'turn',
   );
-  expect(item?.isTruncated).toBe(true);
-  expect(item?.text).toHaveLength(65_536);
-  expect(item?.outcome).toBe('failed');
-  expect(item?.files).toStrictEqual([{ path: '/workspace/a.ts', added: 40_000, removed: 0 }]);
+  expect(item?.text).toBe('');
+  const part = item?.parts.find((part) => part.kind !== 'text');
+  expect(part?.isPreviewCut).toBe(true);
+  expect(part?.preview).toHaveLength(256);
+  expect(part?.outcome).toBe('failed');
+  expect(part?.files).toStrictEqual([{ path: '/workspace/a.ts', added: 40_000, removed: 0 }]);
 });
 
 test.each([

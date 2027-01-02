@@ -200,7 +200,11 @@ export const createCodexEvents = (
           } else if (!captured.oversized) captured.text = message.text;
         }
       }
-      const presented = toHistoryItem({ turnId, item, startedAtMs, completedAtMs });
+      const presented = toHistoryItem(
+        { turnId, item, startedAtMs, completedAtMs },
+        false,
+        method === 'item/started',
+      );
       if (presented) events.item(threadId, presented, method === 'item/completed');
     } else if (
       method === 'item/agentMessage/delta' ||

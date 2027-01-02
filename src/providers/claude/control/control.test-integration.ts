@@ -9,7 +9,12 @@ import { signHmac } from 'jg-crypto';
 import { expectToRejectCode } from 'jg-exception/testing';
 import { hasErrorCode } from 'jg-exception';
 import { createAgentHq } from 'jg-agent-hq';
-import type { IActionCommand, IActionEnvelope, IManagedThread } from 'jg-agent-hq/contracts';
+import type {
+  IActionCommand,
+  IActionEnvelope,
+  IManagedThread,
+  IHistoryItem,
+} from 'jg-agent-hq/contracts';
 import { expect, test, vi } from 'vitest';
 import { z } from 'zod';
 
@@ -491,21 +496,17 @@ test('Claude live items present what history will: thinking and notifications le
       () => api.receipt(input.id),
       (entry) => entry.completion === 'completed',
     );
-    const shown = (item: {
-      nativeId: string;
-      kind: string;
-      text: string;
-      callId: string | null;
-      outcome: string | null;
-      files: unknown[];
-    }) => ({
-      nativeId: item.nativeId,
-      kind: item.kind,
-      text: item.text,
-      callId: item.callId,
-      outcome: item.outcome,
-      files: item.files,
-    });
+    const shown = (item: IHistoryItem) => {
+      const part = item.parts.find((p) => p.kind !== 'text');
+      return {
+        nativeId: item.nativeId,
+        kind: item.kind,
+        text: part?.preview ?? item.text,
+        callId: part?.callId ?? null,
+        outcome: part?.outcome ?? null,
+        files: part?.files ?? [],
+      };
+    };
     const liveItems = live.result.data.map(shown);
     expect(liveItems.map((item) => item.nativeId)).toStrictEqual([
       expect.any(String),
@@ -947,7 +948,18 @@ test('Claude permissions preserve native input and cannot grant a session-wide a
       .poll(async () => (await fixture.request({ kind: 'live-items', threadId: thread.id })).result)
       .toMatchObject({
         data: expect.arrayContaining([
-          expect.objectContaining({ kind: 'tool', text: 'Tool failed' }),
+          expect.objectContaining({
+            kind: 'tool',
+            text: '',
+            parts: [
+              expect.objectContaining({
+                role: 'result',
+                callId: 'tool-request',
+                outcome: 'failed',
+                preview: 'Tool failed',
+              }),
+            ],
+          }),
         ]),
       });
     await fixture.control({

@@ -17,6 +17,7 @@ import { z } from 'zod';
 import {
   MAX_ITEM_IMAGES,
   MAX_ITEM_TEXT_LENGTH,
+  type IActivity,
   type IHistoryItem,
   type IItemDetail,
 } from '../../../contracts/index.js';
@@ -24,12 +25,20 @@ import {
   countLines,
   describeBase64Image,
   keepTextEnd,
+  textPrefix,
+  toActivity,
   toWholeFileDiff,
 } from '../../../sessions/index.js';
 import { nativeProvenance } from '../../../sessions/evidence/index.js';
 import { HQ_ERRORS } from '../../../errors/index.js';
 
-import { FilePatchSchema, QueuedPromptSchema, type IFilePatch, type IRecord } from './types.js';
+import {
+  FilePatchSchema,
+  QueuedPromptSchema,
+  ToolInputSchema,
+  type IFilePatch,
+  type IRecord,
+} from './types.js';
 
 const EXCLUDED = new Set(['_archive', '_archives', '_backup', '_backups']);
 
@@ -259,10 +268,7 @@ const BlockSchema = z.object({
   source: z.unknown().optional(),
 });
 type IBlock = z.infer<typeof BlockSchema>;
-type IPresentation = Pick<
-  IHistoryItem,
-  'nativeType' | 'kind' | 'text' | 'callId' | 'outcome' | 'files'
->;
+type IPresentation = Pick<IHistoryItem, 'nativeType' | 'kind' | 'text' | 'parts'>;
 
 const UNSUPPORTED = '[Unsupported native content]';
 // the wrappers Claude Code writes around what it shows outside a model message
@@ -305,7 +311,7 @@ const toPatchLines = (patch: IFilePatch): string[] =>
   ]);
 
 /** Reads an Edit or Write result's file, counting every line of a created file as added. */
-const toFileChange = (patch: IFilePatch): Pick<IPresentation, 'text' | 'files'> => {
+const toFileChange = (patch: IFilePatch): { text: string; files: IActivity['files'] } => {
   if (patch.type === 'create' && patch.content !== undefined)
     return {
       text: `${patch.filePath}\n${patch.content}`,
@@ -336,22 +342,40 @@ const readCommandText = (text: string): string | null => {
   return args ? `/${name} ${args}` : `/${name}`;
 };
 
-const toUserPresentation = (record: IRecord, text: string): IPresentation | null => {
-  const base = { nativeType: record.type, callId: null, outcome: null, files: [] };
+const toUserPresentation = (
+  record: IRecord,
+  text: string,
+  fullBody: boolean,
+  blockIndex: number,
+): IPresentation | null => {
+  const base = { nativeType: record.type, parts: [] };
   if (text.startsWith('<task-notification>')) return null;
   const local = LOCAL_OUTPUT.exec(text);
   if (local) return { ...base, kind: 'notice', text: local[1]! };
   if (text.startsWith('[Request interrupted by user')) return { ...base, kind: 'notice', text };
   const input = SHELL_INPUT.exec(text);
-  if (input) return { ...base, kind: 'command', text: input[1]!.trim(), callId: record.uuid! };
   const output = SHELL_OUTPUT.exec(text);
-  if (output)
+  if (input || output) {
+    const command = input ? input[1]!.trim() : null;
+    const body = output ? [output[1], output[2]].filter(Boolean).join('\n') : '';
     return {
       ...base,
       kind: 'command',
-      text: [output[1], output[2]].filter(Boolean).join('\n'),
-      callId: record.parentUuid ?? null,
+      text: fullBody ? (command ?? body) : '',
+      parts: [
+        toActivity({
+          kind: 'command',
+          blockIndex,
+          role: input ? 'call' : 'result',
+          status: input ? 'running' : 'completed',
+          label: 'Run command',
+          command,
+          preview: body,
+          callId: input ? record.uuid! : (record.parentUuid ?? null),
+        }),
+      ],
     };
+  }
   return { ...base, kind: 'user-message', text: readCommandText(text) ?? text };
 };
 
@@ -368,65 +392,110 @@ const readInputText = (record: IRecord, isQueuedInput = false): string | null =>
   return text === null || isQueuedInput ? text : (readCommandText(text) ?? text);
 };
 
-/** Presents a native record as the CLI shows it, or null for one it leaves out. */
-const toPresentation = (record: IRecord, isQueuedInput = false): IPresentation | null => {
-  const base = { nativeType: record.type, callId: null, outcome: null, files: [] };
+/** Keeps unknown tool inputs out of the row, including passwords passed to custom tools. */
+const toCall = (block: IBlock, blockIndex: number): IActivity => {
+  const name = block.name ?? 'Tool';
+  const input = ToolInputSchema.safeParse(block.input).data;
+  const base = { blockIndex, callId: block.id ?? null, role: 'call', status: 'running' } as const;
+  if (name === 'Bash')
+    return toActivity({
+      ...base,
+      kind: 'command',
+      label: input?.description?.trim() || 'Run command',
+      command: input?.command ?? null,
+    });
+  const kind =
+    name === 'Read'
+      ? 'read'
+      : name === 'Edit' || name === 'Write' || name === 'MultiEdit'
+        ? 'edit'
+        : name === 'Grep' || name === 'Glob'
+          ? 'search'
+          : 'tool';
+  const path = kind === 'search' ? input?.path : kind === 'tool' ? null : input?.file_path;
+  return toActivity({ ...base, kind, label: path ? name + ' ' + path : name, path: path ?? null });
+};
+
+/** Keeps original block positions even when private reasoning precedes a visible call. */
+const toPresentation = (
+  record: IRecord,
+  isQueuedInput: boolean,
+  fullBody: boolean,
+): IPresentation | null => {
+  const base = { nativeType: record.type, parts: [] };
   if (record.type !== 'user' && record.type !== 'assistant')
     return { ...base, kind: 'unsupported', text: UNSUPPORTED };
   const message = record.type === 'user' ? 'user-message' : 'agent-message';
   const content = record.message?.content;
   if (typeof content !== 'string' && !Array.isArray(content))
     return { ...base, kind: 'unsupported', text: UNSUPPORTED };
-  // the model's thinking stays collapsed in the CLI, so a record holding only thinking is dropped
   const blocks =
     typeof content === 'string'
       ? []
       : content
-          .map((block: unknown) => BlockSchema.safeParse(block).data)
-          .filter((block) => block?.type !== 'thinking' && block?.type !== 'redacted_thinking');
+          .map((raw: unknown, blockIndex) => ({
+            block: BlockSchema.safeParse(raw).data,
+            blockIndex,
+          }))
+          .filter(({ block }) => block?.type !== 'thinking' && block?.type !== 'redacted_thinking');
   if (Array.isArray(content) && blocks.length === 0) return null;
   const text =
     typeof content === 'string'
       ? content
-      : blocks.every((block) => block?.type === 'text')
-        ? blocks.map((block) => block!.text ?? '').join('\n')
+      : blocks.every(({ block }) => block?.type === 'text')
+        ? blocks.map(({ block }) => block!.text ?? '').join('\n')
         : undefined;
   if (record.isCompactSummary) return { ...base, kind: 'notice', text: text ?? UNSUPPORTED };
   if (text !== undefined)
     return isQueuedInput
       ? { ...base, kind: 'user-message', text }
       : record.type === 'user'
-        ? toUserPresentation(record, text)
+        ? toUserPresentation(record, text, fullBody, blocks[0]?.blockIndex ?? 0)
         : { ...base, kind: 'agent-message', text };
-  if (blocks.every((block) => block?.type === 'tool_result')) {
-    const patch = FilePatchSchema.safeParse(record.toolUseResult);
-    return {
-      nativeType: 'tool-result',
-      kind: patch.success ? 'file-change' : 'tool',
-      ...(patch.success
-        ? toFileChange(patch.data)
-        : { text: blocks.map((block) => toResultText(block!)).join('\n'), files: [] }),
-      callId: blocks.length === 1 ? (blocks[0]!.tool_use_id ?? null) : null,
-      outcome: blocks.some((block) => block!.is_error) ? 'failed' : 'succeeded',
-    };
+  const results = blocks.filter(({ block }) => block?.type === 'tool_result');
+  const patch =
+    results.length === 1 ? FilePatchSchema.safeParse(record.toolUseResult).data : undefined;
+  const parts: IHistoryItem['parts'] = [];
+  const lines: string[] = [];
+  for (const { block, blockIndex } of blocks) {
+    if (!isQueuedInput && block?.type === 'tool_use') {
+      parts.push(toCall(block, blockIndex));
+      if (fullBody) lines.push((block.name ?? 'Tool') + '\n' + JSON.stringify(block.input ?? {}));
+    } else if (!isQueuedInput && block?.type === 'tool_result') {
+      const change = patch ? toFileChange(patch) : null;
+      const preview = change?.text ?? toResultText(block);
+      parts.push(
+        toActivity({
+          blockIndex,
+          role: 'result',
+          callId: block.tool_use_id ?? null,
+          kind: change ? 'edit' : 'tool',
+          status: 'completed',
+          label: patch ? 'Edit ' + patch.filePath : 'Tool result',
+          path: patch?.filePath ?? null,
+          files: change?.files ?? [],
+          outcome: block.is_error ? 'failed' : 'succeeded',
+          preview,
+        }),
+      );
+      if (fullBody) lines.push(preview);
+    } else {
+      const prose = !block
+        ? UNSUPPORTED
+        : block.type === 'text'
+          ? (block.text ?? '')
+          : '[Native ' + block.type + ']';
+      parts.push({ kind: 'text', blockIndex, text: prose });
+      lines.push(prose);
+    }
   }
-  const calls = isQueuedInput
-    ? []
-    : blocks.filter((block) => block?.type === 'tool_use' && block.name);
+  if (parts.every((part) => part.kind === 'text'))
+    return { ...base, kind: message, text: lines.join('\n') };
   return {
-    ...base,
-    kind: calls.length > 0 ? 'tool' : message,
-    text: blocks
-      .map((block) => {
-        if (!block) return UNSUPPORTED;
-        if (block.type === 'tool_use' && block.name)
-          return `${block.name}\n${JSON.stringify(block.input ?? {})}`;
-        if (block.type === 'text') return block.text ?? '';
-        return `[Native ${block.type}]`;
-      })
-      .join('\n'),
-    // a record calling several tools can't pair each result with its call
-    callId: calls.length === 1 ? (calls[0]!.id ?? null) : null,
+    nativeType: results.length === blocks.length ? 'tool-result' : record.type,
+    kind: patch ? 'file-change' : 'tool',
+    text: fullBody ? lines.join('\n') : '',
+    parts,
   };
 };
 
@@ -488,14 +557,27 @@ export const toClaudeItem = (
     });
   const queued = readClaudeQueuedInput(native);
   const record = toMessageRecord(native);
-  const presentation = toPresentation(record, queued !== null);
+  const presentation = toPresentation(record, queued !== null, fullBody);
   if (!presentation) return null;
-  const { text } = presentation;
-  let end = fullBody ? text.length : Math.min(text.length, MAX_ITEM_TEXT_LENGTH);
-  if (end < text.length && /[\uD800-\uDBFF]/.test(text.charAt(end - 1))) end -= 1;
   const createdAt = Date.parse(record.timestamp ?? '');
+  const time = Number.isFinite(createdAt) ? createdAt : null;
+  const text = fullBody ? presentation.text : textPrefix(presentation.text, MAX_ITEM_TEXT_LENGTH);
+  let remaining = MAX_ITEM_TEXT_LENGTH;
+  let isTruncated = text.length < presentation.text.length;
+  // evidence paginates the entire normalized text independently of the row budget
+  const parts = fullBody
+    ? []
+    : presentation.parts.map((part) => {
+        if (part.kind !== 'text') return part.role === 'call' ? { ...part, startedAt: time } : part;
+        const body = textPrefix(part.text, remaining);
+        remaining -= body.length;
+        if (body.length < part.text.length) isTruncated = true;
+        return { ...part, text: body };
+      });
   return {
     ...presentation,
+    parts,
+    phase: null,
     nativeId: native.uuid,
     turnId,
     provenance:
@@ -506,9 +588,9 @@ export const toClaudeItem = (
             readInputText(record, queued !== null),
           )
         : nativeProvenance(presentation.kind),
-    text: text.slice(0, end),
-    isTruncated: end < text.length,
-    createdAt: Number.isFinite(createdAt) ? createdAt : null,
+    text,
+    isTruncated,
+    createdAt: time,
   };
 };
 
@@ -565,66 +647,74 @@ const toToolDetail = (
 };
 
 // a tool result's text: its string content, or the text of its content blocks
-const toResultBody = (block: IBlock): string =>
-  Array.isArray(block.content)
-    ? block.content
-        .flatMap((part: unknown) => BlockSchema.safeParse(part).data ?? [])
-        .filter((part) => part.type === 'text')
-        .map((part) => part.text ?? '')
-        .join('\n')
-    : toResultText(block);
+const toResultBody = (block: IBlock): string | null =>
+  block.content == null
+    ? null
+    : Array.isArray(block.content)
+      ? block.content
+          .flatMap((part: unknown) => BlockSchema.safeParse(part).data ?? [])
+          .filter((part) => part.type === 'text')
+          .map((part) => part.text ?? '')
+          .join('\n')
+      : toResultText(block);
 
 // a Bash call's command
 const toShellCommand = (input: unknown): string | null =>
   z.object({ command: z.string() }).safeParse(input).data?.command ?? null;
 
+/** Preserves both the original content position and the message-wide image index. */
+const imageSources = (record: IRecord) => {
+  const content = record.message?.content;
+  const images: { blockIndex: number; data: string | null }[] = [];
+  if (!Array.isArray(content)) return images;
+  for (const [blockIndex, raw] of content.entries()) {
+    const block = BlockSchema.safeParse(raw).data;
+    const sources =
+      block?.type === 'tool_result' && Array.isArray(block.content) ? block.content : [raw];
+    for (const source of sources) {
+      const image = BlockSchema.safeParse(source).data;
+      if (image?.type !== 'image') continue;
+      images.push({
+        blockIndex,
+        data: Base64SourceSchema.safeParse(image.source).data?.data ?? null,
+      });
+      if (images.length === MAX_ITEM_IMAGES) return images;
+    }
+  }
+  return images;
+};
+
 /**
- * Lists the images a record holds, in its message, a queued message included, and in its tool
- * results' content, in order.
- * @param record The record.
- * @returns At most 64 images, each its base64 data, or null for one that has no base64 source.
+ * Lists the images in a message or its results, including queued messages.
+ * @returns Up to 64 base64 bodies, null for an image without a base64 source.
  * @throws
  * - JG_AGENT_HQ_CLAUDE_HISTORY_UNAVAILABLE: The Claude history is unavailable
  */
 export const toClaudeImageData = (record: IRecord): (string | null)[] =>
-  toBlocks(toMessageRecord(record))
-    .flatMap((block) =>
-      block.type === 'tool_result' && Array.isArray(block.content)
-        ? block.content.flatMap((part: unknown) => BlockSchema.safeParse(part).data ?? [])
-        : [block],
-    )
-    .filter((block) => block.type === 'image')
-    .slice(0, MAX_ITEM_IMAGES)
-    .map((block) => Base64SourceSchema.safeParse(block.source).data?.data ?? null);
+  imageSources(toMessageRecord(record)).map((image) => image.data);
 
-// describes each image a record holds, by its index
-const toImages = (record: IRecord): IItemDetail['images'] =>
-  toClaudeImageData(record).map((data, index) => ({
-    index,
-    ...(data === null ? { mediaType: null, byteCount: null } : describeBase64Image(data)),
-  }));
+/** Describes just the selected block's images without renumbering them. */
+const toImages = (record: IRecord, blockIndex?: number): IItemDetail['images'] =>
+  imageSources(record).flatMap((image, index) =>
+    blockIndex !== undefined && image.blockIndex !== blockIndex
+      ? []
+      : [
+          {
+            index,
+            ...(image.data === null
+              ? { mediaType: null, byteCount: null }
+              : describeBase64Image(image.data)),
+          },
+        ],
+  );
 
-/**
- * Tells whether an item answers an earlier record of its turn: a tool result its call, or a `!`
- * shell output the input it follows.
- * @param record The item's record.
- * @param item The item, as history presents it.
- * @returns Whether the item has a call to pair it with.
- */
-export const isClaudeAnswer = (record: IRecord, item: IHistoryItem): boolean =>
-  item.callId !== null &&
-  (item.nativeType === 'tool-result' || (item.kind === 'command' && item.callId !== record.uuid));
-
-/**
- * Tells whether a record is the call an answering item follows.
- * @param candidate The record, one of the item's ancestors.
- * @param item The answering item.
- * @returns Whether the record holds the item's tool call, or is the shell input it follows.
- */
-export const isClaudeCallFor = (candidate: IRecord, item: IHistoryItem): boolean =>
-  item.nativeType === 'tool-result'
-    ? toBlocks(candidate).some((block) => block.type === 'tool_use' && block.id === item.callId)
-    : candidate.uuid === item.callId;
+/** Looks up only the selected tool ID, or the parent UUID for a shell result. */
+export const isClaudeCallFor = (candidate: IRecord, activity: IActivity): boolean =>
+  activity.kind === 'command'
+    ? candidate.uuid === activity.callId
+    : toBlocks(candidate).some(
+        (block) => block.type === 'tool_use' && block.id === activity.callId,
+      );
 
 /**
  * Reads what a developer inspects in one record beyond its display text: a Bash command or `!`
@@ -633,6 +723,7 @@ export const isClaudeCallFor = (candidate: IRecord, item: IHistoryItem): boolean
  * reads as the user message it is.
  * @param native The item's record.
  * @param call The call it answers, or null when it answers none or the call isn't found.
+ * @param activity The selected step, absent on a message.
  * @returns The detail's parts; the item itself comes from `toClaudeItem`.
  * @throws
  * - JG_AGENT_HQ_CLAUDE_HISTORY_UNAVAILABLE: The Claude history is unavailable
@@ -640,15 +731,17 @@ export const isClaudeCallFor = (candidate: IRecord, item: IHistoryItem): boolean
 export const toClaudeDetail = (
   native: IRecord,
   call: IRecord | null,
+  activity?: IActivity,
 ): Omit<IItemDetail, 'item'> => {
   const record = toMessageRecord(native);
   const detail: Omit<IItemDetail, 'item'> = {
     command: null,
     tool: null,
     files: [],
-    images: toImages(record),
+    images: toImages(record, activity?.blockIndex),
+    ...(activity ? { blockIndex: activity.blockIndex } : {}),
   };
-  if (native.type === 'attachment' && readClaudeQueuedInput(native) !== null) return detail;
+  if (!activity) return detail;
   const text = toText(record);
   if (record.type === 'user' && text !== undefined) {
     const input = SHELL_INPUT.exec(text);
@@ -663,13 +756,16 @@ export const toClaudeDetail = (
     }
     return detail;
   }
-  const blocks = toBlocks(record);
-  const result = blocks.find((block) => block.type === 'tool_result');
-  if (result && blocks.every((block) => block.type === 'tool_result')) {
+  const content = record.message?.content;
+  if (!Array.isArray(content)) return detail;
+  const selected = BlockSchema.safeParse(content[activity.blockIndex]).data;
+  if (selected?.type === 'tool_result') {
+    const result = selected;
     const use =
       call &&
       toBlocks(call).find((block) => block.type === 'tool_use' && block.id === result.tool_use_id);
-    const patch = FilePatchSchema.safeParse(record.toolUseResult);
+    const single = toBlocks(record).filter((block) => block.type === 'tool_result').length === 1;
+    const patch = FilePatchSchema.safeParse(single ? record.toolUseResult : null);
     if (patch.success)
       detail.files = [
         patch.data.type === 'create' && patch.data.content !== undefined
@@ -685,7 +781,7 @@ export const toClaudeDetail = (
             },
       ];
     if (use?.name === 'Bash') {
-      const shell = ShellResultSchema.safeParse(record.toolUseResult);
+      const shell = ShellResultSchema.safeParse(single ? record.toolUseResult : null);
       detail.command = toCommandDetail(
         toShellCommand(use.input),
         shell.success
@@ -695,8 +791,8 @@ export const toClaudeDetail = (
     } else detail.tool = toToolDetail(use?.name ?? null, null, toResultBody(result));
     return detail;
   }
-  const use = blocks.find((block) => block.type === 'tool_use' && block.name);
+  const use = selected?.type === 'tool_use' ? selected : undefined;
   if (use?.name === 'Bash') detail.command = toCommandDetail(toShellCommand(use.input), null);
-  else if (use) detail.tool = toToolDetail(use.name!, JSON.stringify(use.input ?? {}), null);
+  else if (use) detail.tool = toToolDetail(use.name ?? null, JSON.stringify(use.input ?? {}), null);
   return detail;
 };

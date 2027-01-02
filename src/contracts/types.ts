@@ -19,6 +19,7 @@ import {
   DEFAULT_PAGE_SIZE,
   MAX_ITEM_IMAGE_BYTES,
   MAX_ITEM_IMAGES,
+  MAX_ACTIVITY_TEXT_LENGTH,
   MAX_ITEM_TEXT_LENGTH,
   MAX_PAGE_SIZE,
   MAX_WAIT_MS,
@@ -50,6 +51,8 @@ const PageFields = {
   limit: z.number().int().min(1).max(MAX_PAGE_SIZE).default(DEFAULT_PAGE_SIZE),
   cursor: CursorSchema.optional(),
 };
+// positions refer to the original native array, including hidden blocks
+const BlockIndexSchema = z.number().int().nonnegative();
 const TargetFields = {
   provider: ProviderIdSchema,
   workspaceRoot: z.string().min(1).max(4096),
@@ -123,6 +126,7 @@ export const HqRequestSchema = z.discriminatedUnion('kind', [
   z.strictObject({
     kind: z.literal('item-detail'),
     ...TargetFields,
+    blockIndex: BlockIndexSchema.optional(),
     turnId: NativeIdSchema,
     nativeItemId: NativeIdSchema,
   }),
@@ -261,13 +265,32 @@ export const HistoryFileSchema = z.object({
 });
 export type IHistoryFile = z.infer<typeof HistoryFileSchema>;
 
-/*
- * Explicit presentation fields; unknown native item kinds are labeled unsupported. `callId` pairs
- * a tool call with its result, `outcome` is what the provider recorded, null when unknown or
- * running, and `files` lists a file change's files; both come from the full record, so cutting
- * the text never changes them. `createdAt` is the item's time in Unix milliseconds, or null when
- * the provider records none.
- */
+// one independently addressable operation or half of a call/result pair
+export const ActivitySchema = z.object({
+  blockIndex: BlockIndexSchema,
+  role: z.enum(['step', 'call', 'result']),
+  callId: z.string().min(1).max(4096).nullable(),
+  kind: z.enum(['command', 'read', 'edit', 'search', 'tool', 'other']),
+  label: z.string().min(1).max(MAX_ACTIVITY_TEXT_LENGTH),
+  command: z.string().max(MAX_ACTIVITY_TEXT_LENGTH).nullable(),
+  path: z.string().max(4096).nullable(),
+  preview: z.string().max(MAX_ACTIVITY_TEXT_LENGTH),
+  isPreviewCut: z.boolean(),
+  status: z.enum(['running', 'completed']),
+  startedAt: z.number().int().nullable(),
+  durationMs: z.number().int().nonnegative().nullable(),
+  outcome: z.enum(['succeeded', 'failed']).nullable(),
+  files: z.array(HistoryFileSchema).max(MAX_PAGE_SIZE),
+});
+export type IActivity = z.infer<typeof ActivitySchema>;
+
+const ProseSchema = z.object({
+  kind: z.literal('text'),
+  blockIndex: BlockIndexSchema,
+  text: z.string(),
+});
+
+// plain messages keep their text, work records put interleaved prose and activity in native order
 export const HistoryItemSchema = z.object({
   nativeId: NativeIdSchema,
   turnId: NativeIdSchema,
@@ -277,9 +300,8 @@ export const HistoryItemSchema = z.object({
   text: z.string(),
   isTruncated: z.boolean(),
   asyncInput: AsyncInputSchema.optional(),
-  callId: z.string().min(1).max(4096).nullable(),
-  outcome: z.enum(['succeeded', 'failed']).nullable(),
-  files: z.array(HistoryFileSchema).max(MAX_PAGE_SIZE),
+  phase: z.enum(['commentary', 'final_answer']).nullable(),
+  parts: z.array(z.union([ProseSchema, ActivitySchema])),
   createdAt: z.number().int().nullable(),
 });
 export type IHistoryItem = z.infer<typeof HistoryItemSchema>;
@@ -302,6 +324,7 @@ export type IItemImageMediaType = z.infer<typeof ItemImageMediaTypeSchema>;
  */
 export const ItemDetailSchema = z.object({
   item: HistoryItemSchema,
+  blockIndex: BlockIndexSchema.optional(),
   command: z
     .object({
       command: z.string().nullable(),

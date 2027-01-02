@@ -1,6 +1,7 @@
 import { expect, test } from 'vitest';
 
 import { toHistoryItem, toSessionState } from './index.js';
+import { toItemDetail } from './transformers.js';
 
 test('explicit asynchronous questions retain their ordered native contract', () => {
   expect(
@@ -97,6 +98,87 @@ test('ordinary prose and a questions field without explicit async delivery acqui
   expect(item).not.toHaveProperty('asyncInput');
 });
 
+test.each(['commentary', 'final_answer'] as const)(
+  'message phase %s survives projection',
+  (phase) => {
+    expect(
+      toHistoryItem({
+        turnId: 'turn',
+        item: { id: 'item', type: 'agentMessage', text: 'Ready', phase },
+      }),
+    ).toMatchObject({ phase, text: 'Ready', parts: [] });
+  },
+);
+
+test.each([
+  ['/bin/bash -lc \'cd /workspace && cat "my file"\'', 'cat "my file"'],
+  ["bash -c 'cd /workspace && one && two'", 'cd /workspace && one && two'],
+  ['cd "my dir" && ls', 'ls'],
+  ['cd "$ROOT" && ls', 'cd "$ROOT" && ls'],
+  ["sh -c 'printf hi' extra", "sh -c 'printf hi' extra"],
+  ["bash -lc 'echo '\\''hello'\\'''", "echo 'hello'"],
+  ['cd music || exit', 'cd music || exit'],
+  ['echo x; cd next', 'echo x; cd next'],
+])('display command %s preserves exact detail', (command, display) => {
+  const entry = {
+    turnId: 'turn',
+    item: {
+      type: 'commandExecution',
+      id: 'one',
+      command,
+      status: 'inProgress',
+      commandActions: [{ type: 'unknown' }],
+    },
+  };
+  expect(toHistoryItem(entry)?.parts).toMatchObject([
+    { kind: 'command', command: display, status: 'running', startedAt: null, durationMs: null },
+  ]);
+  expect(toItemDetail(entry, 0).command).toMatchObject({ command, output: null });
+});
+
+test('native command actions and tool titles label work without other arguments', () => {
+  const item = {
+    type: 'commandExecution',
+    id: 'one',
+    status: 'completed',
+    command: 'cat file',
+    commandActions: [{ type: 'read', name: 'file', path: '/dir/file' }],
+  };
+  expect(
+    toHistoryItem({ turnId: 't', item, startedAtMs: 10, completedAtMs: 30 })?.parts,
+  ).toMatchObject([
+    {
+      kind: 'read',
+      label: 'Read file',
+      path: '/dir/file',
+      startedAt: 10,
+      durationMs: 20,
+      status: 'completed',
+      outcome: 'succeeded',
+    },
+  ]);
+  const tool = {
+    ...item,
+    type: 'dynamicToolCall',
+    tool: 'download',
+    arguments: { title: 'Read the logs', password: 'private input' },
+  };
+  const row = toHistoryItem({ turnId: 't', item: tool });
+  expect(row?.parts).toMatchObject([{ label: 'Read the logs', kind: 'tool' }]);
+  expect(JSON.stringify(row)).not.toContain('private input');
+});
+
+test('opening a web search preserves the query beyond the row preview', () => {
+  const query = 'term '.repeat(60) + '"quoted"\n😀';
+  const entry = { turnId: 'turn', item: { id: 'search', type: 'webSearch', query } };
+  expect(toHistoryItem(entry)?.parts).toMatchObject([{ kind: 'search', isPreviewCut: true }]);
+  expect(toItemDetail(entry, 0).tool).toMatchObject({
+    name: 'webSearch',
+    input: JSON.stringify({ query }),
+    result: null,
+  });
+});
+
 test('native MCP tool activity retains its identity, input and bounded output', () => {
   const item = toHistoryItem({
     turnId: 'turn',
@@ -111,22 +193,41 @@ test('native MCP tool activity retains its identity, input and bounded output', 
     },
   })!;
   expect(item.kind).toBe('tool');
-  expect(item.text).toContain('docs/lookup (completed)');
-  expect(item.text).toContain('"query":"protocol"');
-  expect(item.isTruncated).toBe(true);
-  const last = item.text.charCodeAt(item.text.length - 1);
-  expect(last >= 0xd800 && last <= 0xdbff).toBe(false);
+  expect(item.text).toBe('');
+  expect(item.parts).toMatchObject([{ label: 'docs/lookup', isPreviewCut: true, role: 'step' }]);
+  const [part] = item.parts;
+  if (!part || part.kind === 'text') throw new Error('missing tool');
+  expect(part.preview).toMatch(/^\{"content":"/);
+  expect(part.preview).not.toMatch(/[\uD800-\uDBFF]$/);
+  expect(
+    toItemDetail(
+      {
+        turnId: 'turn',
+        item: {
+          id: 'call',
+          type: 'mcpToolCall',
+          server: 'docs',
+          tool: 'lookup',
+          status: 'completed',
+          arguments: { query: 'protocol' },
+          result: { content: '🧪'.repeat(40_000) },
+        },
+      },
+      0,
+    ).tool,
+  ).toMatchObject({ input: '{"query":"protocol"}', isResultStartCut: true });
 });
 
 const present = (item: { type: string } & Record<string, unknown>) => {
   const presented = toHistoryItem({ turnId: 'turn', item: { id: 'item', ...item } });
+  const step = presented?.parts.find((part) => part.kind !== 'text');
   return (
     presented && {
       kind: presented.kind,
-      text: presented.text,
-      callId: presented.callId,
-      outcome: presented.outcome,
-      files: presented.files,
+      text: step?.preview ?? presented.text,
+      callId: step?.callId ?? null,
+      outcome: step?.outcome ?? null,
+      files: step?.files ?? [],
     }
   );
 };

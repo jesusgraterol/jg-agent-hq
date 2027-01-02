@@ -1,4 +1,5 @@
 import type { IHistoryItem, IProviderId } from '../../contracts/index.js';
+import { toActivity } from '../../sessions/index.js';
 
 /*
  * An unfinished entry's turn ended before its provider finished it, as when an interrupt or a
@@ -13,6 +14,28 @@ type ILiveThread = {
 };
 // serialized accounting includes escaping/identifiers and leaves space inside the IPC frame
 const MAX_LIVE_BYTES = 4 * 1024 * 1024;
+
+/** Matches native positions before client text limits, allowing shortened saved output. */
+const matchesParts = (live: IHistoryItem, saved: IHistoryItem): boolean =>
+  live.parts.length === saved.parts.length &&
+  live.parts.every((part, index) => {
+    const other = saved.parts[index]!;
+    if (part.blockIndex !== other.blockIndex) return false;
+    if (part.kind === 'text' || other.kind === 'text')
+      return part.kind === 'text' && other.kind === 'text' && part.text === other.text;
+    return (
+      part.role === other.role &&
+      part.callId === other.callId &&
+      part.status === other.status &&
+      part.outcome === other.outcome &&
+      (part.outcome !== null ||
+        part.callId !== null ||
+        (part.kind === other.kind &&
+          part.command === other.command &&
+          part.preview === other.preview &&
+          part.isPreviewCut === other.isPreviewCut))
+    );
+  });
 
 /**
  * Keeps a bounded presentation window until matching native history has been flushed. Every
@@ -42,7 +65,12 @@ export class LiveItems {
   }
 
   /** Replaces one native item without persisting token or tool-output bodies. */
-  public put(nativeId: string, item: IHistoryItem, isComplete: boolean): void {
+  public put(
+    nativeId: string,
+    item: IHistoryItem,
+    isComplete: boolean,
+    replacedIds: string[] = [],
+  ): void {
     let thread = this.__threads.get(nativeId);
     if (!thread) {
       if (this.__threads.size >= 32) this.__remove(this.__threads.keys().next().value!);
@@ -53,6 +81,13 @@ export class LiveItems {
         backgroundCommands: 0,
       };
       this.__threads.set(nativeId, thread);
+    }
+    for (const id of replacedIds) {
+      const replacedKey = JSON.stringify([item.turnId, id]);
+      const preview = thread.items.get(replacedKey);
+      if (!preview || preview.isComplete) continue;
+      this.__bytes -= preview.bytes;
+      thread.items.delete(replacedKey);
     }
     thread.revision = this.__change();
     const key = JSON.stringify([item.turnId, item.nativeId]);
@@ -118,17 +153,6 @@ export class LiveItems {
       thread.revision = this.__change();
   }
 
-  /** Replaces an ephemeral stream identity when the native persisted identity arrives. */
-  public replace(nativeId: string, turnId: string, itemId: string): void {
-    const thread = this.__threads.get(nativeId);
-    const key = JSON.stringify([turnId, itemId]);
-    const entry = thread?.items.get(key);
-    if (!thread || !entry) return;
-    this.__bytes -= entry.bytes;
-    thread.items.delete(key);
-    thread.revision = this.__change();
-  }
-
   /** Appends bounded text; a truncated prefix is never presented as the complete item. */
   public append(nativeId: string, turnId: string, itemId: string, delta: string): void {
     const thread = this.__threads.get(nativeId);
@@ -138,6 +162,17 @@ export class LiveItems {
         thread.hasGap = true;
         thread.revision = this.__change();
       }
+      return;
+    }
+    // Codex command deltas extend the selected step, never the message body
+    const [part] = entry.item.parts;
+    if (part?.kind === 'command') {
+      if (!part.isPreviewCut)
+        this.put(
+          nativeId,
+          { ...entry.item, parts: [toActivity({ ...part, preview: part.preview + delta })] },
+          false,
+        );
       return;
     }
     if (entry.item.isTruncated) return;
@@ -231,8 +266,10 @@ export class LiveItems {
           entry.item.nativeType === item.nativeType &&
           entry.item.kind === item.kind &&
           JSON.stringify(entry.item.asyncInput) === JSON.stringify(item.asyncInput) &&
-          ((entry.item.text === item.text && entry.item.isTruncated === item.isTruncated) ||
-            (item.outcome !== null && entry.item.outcome === item.outcome))
+          entry.item.phase === item.phase &&
+          entry.item.text === item.text &&
+          entry.item.isTruncated === item.isTruncated &&
+          matchesParts(entry.item, item)
         ) {
           this.__bytes -= entry.bytes;
           thread.items.delete(key);

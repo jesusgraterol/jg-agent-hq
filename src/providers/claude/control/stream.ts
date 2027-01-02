@@ -379,7 +379,9 @@ export const receiveClaudeMessage = (
     const content = z
       .object({ message: z.object({ id: z.string().optional(), content: z.unknown() }) })
       .parse(raw).message;
-    const blocks = z.array(z.object({ type: z.string() })).safeParse(content.content);
+    const blocks = z
+      .array(z.object({ type: z.string(), id: z.string().optional() }))
+      .safeParse(content.content);
     // only an HQ input's turn captures a result, since only its action can hold one
     const input = session.input;
     if (frame.type === 'assistant' && blocks.success && input && turn === input) {
@@ -397,16 +399,32 @@ export const receiveClaudeMessage = (
       }
     }
     const replacedIds: string[] = [];
-    if (blocks.success && content.id === session.apiMessageId)
-      for (const block of blocks.data) {
-        const preview = [...session.previews].find(
-          ([, candidate]) => candidate.type === block.type,
-        );
-        if (preview) {
-          session.previews.delete(preview[0]);
-          replacedIds.push(preview[1].id);
-        }
+    if (frame.type === 'assistant' && blocks.success && content.id === session.apiMessageId) {
+      const textPreviews = [...session.previews].filter(([, part]) => part.type === 'text');
+      const onlyTextIndex =
+        textPreviews.length === 1 && blocks.data.filter((b) => b.type === 'text').length === 1
+          ? textPreviews[0]![0]
+          : undefined;
+      for (const [index, block] of blocks.data.entries()) {
+        // a split wrapper may contain just the second call, at its own local index zero
+        const position =
+          block.type === 'tool_use' && block.id
+            ? [...session.previews].find(([, preview]) => preview.callId === block.id)?.[0]
+            : block.type === 'text'
+              ? (onlyTextIndex ?? index)
+              : index;
+        if (position === undefined) continue;
+        const preview = session.previews.get(position);
+        if (
+          !preview ||
+          preview.type !== block.type ||
+          (block.type === 'tool_use' && preview.callId !== block.id)
+        )
+          continue;
+        session.previews.delete(position);
+        replacedIds.push(preview.id);
       }
+    }
     if (item) events?.item(session.id, item, true, replacedIds);
     if (frame.type === 'user') resolveRequests(session, message, events);
   } else if ('event' in frame) {
@@ -430,7 +448,14 @@ export const receiveClaudeMessage = (
       );
       // a block the CLI leaves out, such as thinking, has no preview to show or replace
       if (preview) {
-        session.previews.set(event.index, { id, type: event.content_block.type });
+        for (const part of preview.parts) part.blockIndex = event.index;
+        session.previews.set(event.index, {
+          id,
+          type: event.content_block.type,
+          ...(event.content_block.type === 'tool_use' && event.content_block.id
+            ? { callId: event.content_block.id }
+            : {}),
+        });
         events?.item(session.id, preview, false);
       }
     } else if (event.type === 'content_block_delta' && event.delta.type === 'text_delta') {

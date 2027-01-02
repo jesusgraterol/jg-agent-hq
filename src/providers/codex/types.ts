@@ -173,6 +173,7 @@ export type ICodexProvider = {
     nativeId: string,
     turnId: string,
     nativeItemId: string,
+    blockIndex?: number,
   ): Promise<IItemDetail | null>;
   /**
    * Reads one image an item of a turn holds or names, by its index in the item's detail.

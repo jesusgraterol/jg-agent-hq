@@ -244,7 +244,9 @@ export const createCodexProvider = async (
           sortDirection: 'desc',
         }),
       );
-      const entry = page.data.find((candidate) => candidate.item.id === nativeItemId);
+      const entry = page.data.find(
+        (candidate) => candidate.turnId === turnId && candidate.item.id === nativeItemId,
+      );
       if (entry) return entry;
       cursor = page.nextCursor ?? undefined;
     } while (cursor);
@@ -358,11 +360,12 @@ export const createCodexProvider = async (
         nextCursor: page.nextCursor,
       };
     },
-    async readItemDetail(nativeId, turnId, nativeItemId) {
+    async readItemDetail(nativeId, turnId, nativeItemId, blockIndex) {
       const entry = await findItem(nativeId, turnId, nativeItemId);
       if (!entry) return null;
       const item = toHistoryItem(entry);
-      return item && { item, ...toItemDetail(entry) };
+      if (!item || (item.parts.length ? blockIndex !== 0 : blockIndex !== undefined)) return null;
+      return { item, ...toItemDetail(entry, blockIndex) };
     },
     async readItemImage(nativeId, turnId, nativeItemId, index) {
       const entry = await findItem(nativeId, turnId, nativeItemId);

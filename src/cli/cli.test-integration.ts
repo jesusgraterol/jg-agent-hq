@@ -315,16 +315,28 @@ test('item-detail and item-image read one item through the installed command', a
       nativeId,
     ];
     expect(
-      await read(...target, '--turn-id', prompt.uuid, '--native-item-id', call.uuid),
+      await read(
+        ...target,
+        '--turn-id',
+        prompt.uuid,
+        '--native-item-id',
+        call.uuid,
+        '--block-index',
+        '0',
+      ),
     ).toMatchObject({
       schemaVersion: 1,
       kind: 'item-detail',
       result: {
+        blockIndex: 0,
         item: { nativeId: call.uuid, kind: 'tool' },
         command: { command: 'ls', output: null },
         tool: null,
       },
     });
+    await expect(
+      read(...target, '--turn-id', prompt.uuid, '--native-item-id', call.uuid, '--block-index', ''),
+    ).rejects.toThrow();
     // one item is read only within its turn
     await expect(read(...target, '--native-item-id', call.uuid)).rejects.toThrow();
     const image = [

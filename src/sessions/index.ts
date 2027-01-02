@@ -4,6 +4,8 @@ export {
   decodeHistoryCursor,
   encodeHistoryCursor,
   limitItemText,
+  textPrefix,
+  toActivity,
   countLines,
   keepTextEnd,
   toWholeFileDiff,

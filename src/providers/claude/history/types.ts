@@ -81,6 +81,14 @@ export const QueuedPromptSchema = z.object({
   ]),
   source_uuid: z.uuid(),
 });
+// only presentation metadata from known tools belongs in activity rows
+export const ToolInputSchema = z.object({
+  command: z.string().optional(),
+  description: z.string().optional(),
+  file_path: z.string().min(1).max(4096).optional(),
+  path: z.string().min(1).max(4096).optional(),
+});
+
 // the file Claude Code records on an Edit or Write result; a created file's patch is empty
 export const FilePatchSchema = z.object({
   filePath: z.string().min(1).max(4096),
