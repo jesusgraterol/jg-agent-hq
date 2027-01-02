@@ -299,6 +299,60 @@ test.each(['codex', 'claude'] as const)(
   },
 );
 
+test.each([
+  ['exact', '  first line\n    last line\n', true],
+  ['one space changed', ' first line\n    last line\n', false],
+] as const)(
+  'Claude saved skill markup links to the acknowledged action only for exact input (%s)',
+  async (_case, recorded, matches) => {
+    await withClaudeRuntime(async (fixture) => {
+      const api = await setup(fixture, 'claude');
+      const skill = (await api.catalog()).data.find(({ name }) => name === 'explicit-skill')!;
+      const action = api.envelope({
+        kind: 'message',
+        threadId: api.managed.id,
+        input: { kind: 'skill', skillId: skill.id, arguments: '  first line\n    last line\n' },
+      });
+      await api.submit(action);
+      const sent = await api.until(
+        () => api.receipt(action.id),
+        (receipt) => receipt.completion === 'completed',
+      );
+      expect(sent.delivery).toBe('acknowledged');
+      expect(await api.inputs()).toStrictEqual([
+        [{ type: 'text', text: '/explicit-skill   first line\n    last line\n' }],
+      ]);
+      const nativeId = api.managed.nativeId!;
+      // use the fixture's acknowledged turn and replace only its synthetic transcript with command markup
+      const record = claudeRecord(fixture.workspaceRoot, nativeId, {
+        uuid: sent.nativeTurnId!,
+        text:
+          '<command-name>/explicit-skill</command-name>\n<command-args>' +
+          recorded +
+          '</command-args>',
+      });
+      await writeFile(fixture.transcript(nativeId), JSON.stringify(record) + '\n');
+      const page = await fixture.request({
+        kind: 'items',
+        provider: 'claude',
+        workspaceRoot: fixture.workspaceRoot,
+        nativeId,
+      });
+      const text = '/explicit-skill ' + recorded;
+      expect(page.result.data[0]).toMatchObject({
+        text,
+        turnId: sent.nativeTurnId,
+        provenance: {
+          nativeInputId: sent.nativeTurnId,
+          nativeInputSha256: createHash('sha256').update(text).digest('hex'),
+          actionId: matches ? action.id : null,
+          grantsAuthority: false,
+        },
+      });
+    });
+  },
+);
+
 test.each(['codex', 'claude'] as const)(
   '%s busy skill input stays queued and retains its native selection for explicit release',
   async (provider) => {

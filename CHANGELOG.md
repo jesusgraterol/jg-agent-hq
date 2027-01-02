@@ -2,6 +2,7 @@
 
 ## 14.0.0
 
+- Preserve argument whitespace when reading Claude command markup so the displayed skill and its input fingerprint match the submitted invocation.
 - **Breaking.** History and live items now expose message phase and ordered text and activity parts. Replace record-level outcome and file reads with the selected activity. Pass its original `blockIndex` to `item-detail` (CLI `--block-index`). Request separate call and result records when paired.
 - Show active agent messages as writing status without partial prose or per-token revisions. Completed messages replace their live markers. Step previews keep up to 256 UTF-16 code units and selected results retain the existing 65,536-unit tail and cut notice.
 - Reject the runtime lifetime on unexpected SQLite worker loss so a supervising host can restart it. The database schema is unchanged.

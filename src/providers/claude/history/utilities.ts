@@ -338,7 +338,7 @@ const toFileChange = (patch: IFilePatch): { text: string; files: IActivity['file
 const readCommandText = (text: string): string | null => {
   const name = COMMAND.test(text) ? COMMAND_NAME.exec(text)?.[1] : undefined;
   if (!name) return null;
-  const args = COMMAND_ARGS.exec(text)?.[1]?.trim();
+  const args = COMMAND_ARGS.exec(text)?.[1];
   return args ? `/${name} ${args}` : `/${name}`;
 };
 

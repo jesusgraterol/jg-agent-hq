@@ -30,6 +30,33 @@ const presented = (record: IRecord) => {
     }
   );
 };
+
+test.each([
+  [
+    'plain invocation',
+    '/review   first line\n    last line\n',
+    '/review   first line\n    last line\n',
+  ],
+  [
+    'command markup',
+    '<command-name>/review</command-name><command-args>  first line\n    last line\n</command-args>',
+    '/review   first line\n    last line\n',
+  ],
+  [
+    'whitespace only',
+    '<command-name>/review</command-name><command-args> \t\n</command-args>',
+    '/review  \t\n',
+  ],
+  ['missing arguments', '<command-name>/review</command-name>', '/review'],
+  [
+    'empty arguments',
+    '<command-name>review</command-name><command-args></command-args>',
+    '/review',
+  ],
+])('preserves recorded argument whitespace for %s', (_description, recorded, expected) => {
+  expect(toClaudeItem(user(recorded), 'turn')?.text).toBe(expected);
+});
+
 const editResult = {
   filePath: '/workspace/a.ts',
   oldString: 'old',

@@ -263,6 +263,38 @@ test.each([
   },
 );
 
+test('Claude command markup and plain text preserve the same native invocation and fingerprint', async () => {
+  await withClaudeRuntime(async ({ workspaceRoot, transcript, request }) => {
+    const nativeId = randomUUID();
+    const text = '/review   first line\n    last line\n';
+    const plain = claudeRecord(workspaceRoot, nativeId, { text });
+    const command = claudeRecord(workspaceRoot, nativeId, {
+      parentUuid: plain.uuid,
+      text: '<command-message>review</command-message>\n<command-name>/review</command-name>\n<command-args>  first line\n    last line\n</command-args>',
+    });
+    await writeFile(transcript(nativeId), toLines([plain, command]));
+    const { result } = await request({
+      kind: 'items',
+      provider: 'claude',
+      workspaceRoot,
+      nativeId,
+    });
+    const nativeInputSha256 = createHash('sha256').update(text).digest('hex');
+    expect(result.data).toHaveLength(2);
+    for (const item of result.data)
+      expect(item).toMatchObject({
+        kind: 'user-message',
+        text,
+        provenance: {
+          nativeInputId: item.nativeId,
+          nativeInputSha256,
+          actionId: null,
+          grantsAuthority: false,
+        },
+      });
+  });
+});
+
 test.each([
   '<bash-input>echo quoted</bash-input>',
   '<command-message>quoted</command-message><command-name>/quoted</command-name>',
