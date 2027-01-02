@@ -1,5 +1,9 @@
-import type { IHistoryItem, IProviderId } from '../../contracts/index.js';
-import { toActivity } from '../../sessions/index.js';
+import {
+  MAX_ITEM_TEXT_LENGTH,
+  type IHistoryItem,
+  type IProviderId,
+} from '../../contracts/index.js';
+import { textPrefix, toActivity } from '../../sessions/index.js';
 
 /*
  * An unfinished entry's turn ended before its provider finished it, as when an interrupt or a
@@ -37,10 +41,32 @@ const matchesParts = (live: IHistoryItem, saved: IHistoryItem): boolean =>
     );
   });
 
-/**
- * Keeps a bounded presentation window until matching native history has been flushed. Every
- * change takes a new revision and is reported.
- */
+// an interrupted draft stays available to the flush tracker, never to readers
+const isPrivateDraft = (entry: ILiveEntry): boolean =>
+  entry.isUnfinished && entry.item.kind === 'agent-message' && !entry.item.asyncInput;
+
+/** Strips only unfinished agent prose, retaining user input, questions and concurrent calls. */
+const present = ({
+  item,
+  isComplete,
+  isUnfinished,
+}: ILiveEntry): IHistoryItem & { state: 'active' | 'awaiting-flush' } => {
+  const state = isComplete ? 'awaiting-flush' : 'active';
+  if (
+    (!isComplete || isUnfinished) &&
+    (item.kind === 'agent-message' || item.nativeType === 'assistant')
+  )
+    return {
+      ...item,
+      state,
+      text: '',
+      isTruncated: false,
+      parts: item.parts.filter((part) => part.kind !== 'text'),
+    };
+  return { ...item, state };
+};
+
+/** Keeps a bounded window until history flushes. Only visible changes wake readers. */
 export class LiveItems {
   private readonly __threads = new Map<string, ILiveThread>();
   private readonly __onChange: () => void;
@@ -132,10 +158,33 @@ export class LiveItems {
     );
   }
 
+  /** Retires unfinished writing left by an earlier turn, including after a missed turn end. */
+  public startTurn(nativeId: string, turnId: string): void {
+    const thread = this.__threads.get(nativeId);
+    if (thread && this.__endWriting(thread, turnId)) thread.revision = this.__change();
+  }
+
+  private __endWriting(thread: ILiveThread, exceptTurnId?: string): boolean {
+    let changed = false;
+    for (const entry of thread.items.values()) {
+      if (
+        !entry.isComplete &&
+        entry.item.kind === 'agent-message' &&
+        entry.item.turnId !== exceptTurnId
+      ) {
+        entry.isComplete = true;
+        entry.isUnfinished = true;
+        changed = true;
+      }
+    }
+    return changed;
+  }
+
   /** Marks missing native stream evidence without discarding the surviving presentation. */
   public markGap(nativeId: string): void {
     const thread = this.__threads.get(nativeId);
     if (thread) {
+      this.__endWriting(thread);
       thread.hasGap = true;
       thread.revision = this.__change();
     }
@@ -157,8 +206,9 @@ export class LiveItems {
   public append(nativeId: string, turnId: string, itemId: string, delta: string): void {
     const thread = this.__threads.get(nativeId);
     const entry = thread?.items.get(JSON.stringify([turnId, itemId]));
+    if (entry?.isUnfinished) return;
     if (!entry || entry.isComplete) {
-      if (thread) {
+      if (thread && !thread.hasGap) {
         thread.hasGap = true;
         thread.revision = this.__change();
       }
@@ -166,7 +216,7 @@ export class LiveItems {
     }
     // Codex command deltas extend the selected step, never the message body
     const [part] = entry.item.parts;
-    if (part?.kind === 'command') {
+    if (entry.item.kind === 'command' && part && part.kind !== 'text') {
       if (!part.isPreviewCut)
         this.put(
           nativeId,
@@ -175,19 +225,23 @@ export class LiveItems {
         );
       return;
     }
-    if (entry.item.isTruncated) return;
-    const text = entry.item.text + delta;
-    let end = Math.min(text.length, 65_536);
-    if (end < text.length && /[\uD800-\uDBFF]/.test(text[end - 1]!)) end -= 1;
-    this.put(
-      nativeId,
-      {
-        ...entry.item,
-        text: text.slice(0, end),
-        isTruncated: entry.item.isTruncated || end < text.length,
-      },
-      false,
+    if (entry.item.kind !== 'agent-message' || entry.item.isTruncated) return;
+    /*
+     * Reserve the worst-case JSON escape size per new code unit. Hidden input cannot
+     * evict visible items and never requires serializing the growing draft.
+     */
+    const available = Math.floor((MAX_LIVE_BYTES - this.__bytes) / 6);
+    const chunk = textPrefix(
+      delta,
+      Math.min(available, MAX_ITEM_TEXT_LENGTH - entry.item.text.length),
     );
+    entry.item = {
+      ...entry.item,
+      text: entry.item.text + chunk,
+      isTruncated: chunk.length < delta.length,
+    };
+    entry.bytes += chunk.length * 6;
+    this.__bytes += chunk.length * 6;
   }
 
   /** Returns a copy of the bounded window and explicit incompleteness evidence. */
@@ -208,10 +262,7 @@ export class LiveItems {
       unchanged: afterRevision === revision,
       data:
         thread && afterRevision !== revision
-          ? [...thread.items.values()].map((entry) => ({
-              ...entry.item,
-              state: entry.isComplete ? 'awaiting-flush' : 'active',
-            }))
+          ? [...thread.items.values()].filter((entry) => !isPrivateDraft(entry)).map(present)
           : [],
       hasGap: thread?.hasGap ?? true,
       backgroundCommands: thread?.backgroundCommands ?? 0,
@@ -236,7 +287,7 @@ export class LiveItems {
       if (entry.isUnfinished && turns.has(entry.item.turnId)) {
         this.__bytes -= entry.bytes;
         thread.items.delete(key);
-        thread.revision = this.__change();
+        if (!isPrivateDraft(entry)) thread.revision = this.__change();
       }
     const outputKeys =
       provider === 'claude'
@@ -293,16 +344,18 @@ export class LiveItems {
     return false;
   }
 
-  /** Keeps a turn's partial items available until native history holds the turn. */
+  /** Stops writing and retains bounded partial items until native history holds the turn. */
   public completeTurn(nativeId: string, turnId: string): void {
     const thread = this.__threads.get(nativeId);
     if (!thread) return;
-    thread.revision = this.__change();
+    let changed = false;
     for (const entry of thread.items.values())
       if (entry.item.turnId === turnId && !entry.isComplete) {
         entry.isComplete = true;
         entry.isUnfinished = true;
+        changed = true;
       }
+    if (changed) thread.revision = this.__change();
   }
 
   /** Releases one cached window when the bounded window collection must evict it. */

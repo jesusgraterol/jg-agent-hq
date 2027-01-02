@@ -1488,11 +1488,8 @@ test('a message Codex cut and never saved leaves the live window once history ho
       (entry) => entry.state === 'interrupted',
     );
     const cut = await fixture.request({ kind: 'live-items', threadId: thread.id });
-    expect(
-      cut.kind === 'live-items' &&
-        cut.result.data.map(({ nativeId, text, state }) => [nativeId, text, state]),
-    ).toStrictEqual([['live-1', 'Live response', 'awaiting-flush']]);
-    // a page of another turn leaves it waiting
+    expect(cut).toMatchObject({ kind: 'live-items', result: { data: [], hasGap: false } });
+    // neither a late flush nor a page from a different turn should restore partial output
     await fixture.control({
       items: [
         {
@@ -2144,8 +2141,24 @@ test('large live windows bound serialized output, expose gaps and truncate text 
     const unicode = await fixture.request({ kind: 'live-items', threadId: thread.id });
     if (unicode.kind !== 'live-items') throw new Error('wrong response');
     const item = unicode.result.data.find((entry) => entry.nativeId === 'unicode-item')!;
-    expect(item.isTruncated).toBe(true);
-    expect(item.text).toBe('😀'.repeat(32_768));
+    expect(item).toMatchObject({ state: 'active', text: '', isTruncated: false, parts: [] });
+    await send([
+      {
+        method: 'item/completed',
+        params: {
+          threadId: thread.nativeId,
+          turnId: active.activeTurnId,
+          item: { id: 'unicode-item', type: 'agentMessage', text: '😀'.repeat(40_000) },
+        },
+      },
+    ]);
+    const completed = await fixture.request({ kind: 'live-items', threadId: thread.id });
+    if (completed.kind !== 'live-items') throw new Error('wrong response');
+    expect(completed.result.data.find((entry) => entry.nativeId === 'unicode-item')).toMatchObject({
+      state: 'awaiting-flush',
+      isTruncated: true,
+      text: '😀'.repeat(32_768),
+    });
   } finally {
     await fixture.close();
   }

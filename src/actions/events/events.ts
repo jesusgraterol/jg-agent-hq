@@ -432,6 +432,8 @@ export const createEvents = (
       !controlled.has(key(provider, observation.nativeThreadId))
     )
       return;
+    if (observation.kind === 'turn-started')
+      live.startTurn(key(provider, observation.nativeThreadId), observation.nativeTurnId);
     if (observation.kind === 'turn-completed')
       live.completeTurn(key(provider, observation.nativeThreadId), observation.nativeTurnId);
     enqueue(provider, () => observe(observation), source);

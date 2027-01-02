@@ -126,21 +126,39 @@ export const toActivity = (
 };
 
 /**
- * Cuts each item's text to a limit on a code-point boundary, marking the items it cut, after
- * everything that compares the persisted text, such as live-item reconciliation, has read it.
- * Live items and queued input text are cut the same way.
- * @param items The items as their provider presents them.
- * @param textLimit The most UTF-16 code units of text an item keeps.
- * @returns The items with their text cut.
+ * Applies one Unicode-safe prose budget after reconciliation, including mixed records.
+ * Previews have independent cuts. Questions and activity identity never depend on a text limit.
+ * @param item The persisted or live record, or a queued input.
+ * @param textLimit The maximum number of UTF-16 code units to keep.
+ * @returns The original item when no cut is needed, otherwise a clipped copy.
  */
-export const limitItemText = <TItem extends Pick<IHistoryItem, 'text' | 'isTruncated'>>(
-  items: TItem[],
+export const limitItemText = <
+  TItem extends Pick<IHistoryItem, 'text' | 'isTruncated'> & Partial<Pick<IHistoryItem, 'parts'>>,
+>(
+  item: TItem,
   textLimit: number,
-): TItem[] =>
-  items.map((item) => {
-    if (item.text.length <= textLimit) return item;
-    return { ...item, text: textPrefix(item.text, textLimit), isTruncated: true };
-  });
+): TItem => {
+  const text = textPrefix(item.text, textLimit);
+  let isTruncated = item.isTruncated || text.length < item.text.length;
+  let remaining = text.length === item.text.length ? textLimit - text.length : 0;
+  let parts: IHistoryItem['parts'] | undefined;
+  const original = item.parts ?? [];
+  for (const [index, part] of original.entries()) {
+    if (part.kind === 'text') {
+      if (part.text.length > remaining) {
+        parts ??= original.slice();
+        parts[index] = { ...part, text: textPrefix(part.text, remaining) };
+        isTruncated = true;
+      }
+      remaining = Math.max(0, remaining - part.text.length);
+    } else if (part.preview.length > textLimit) {
+      parts ??= original.slice();
+      parts[index] = { ...part, preview: textPrefix(part.preview, textLimit), isPreviewCut: true };
+    }
+  }
+  if (parts) return { ...item, text, parts, isTruncated };
+  return text === item.text ? item : { ...item, text, isTruncated };
+};
 
 /**
  * Counts a text's lines, as a file holding it has them.

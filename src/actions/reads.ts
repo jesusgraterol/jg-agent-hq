@@ -100,7 +100,7 @@ export const readControl = async (
       result: {
         data: page.data.map((action) => ({
           ...action,
-          queuedText: action.queuedText && limitItemText([action.queuedText], textLimit)[0]!,
+          queuedText: action.queuedText && limitItemText(action.queuedText, textLimit),
         })),
         nextCursor: nextPageCursor(page, filters),
       },
@@ -160,6 +160,6 @@ export const readControl = async (
   await correlateEvidenceOrigins(items.data, thread.provider, thread.nativeId, store);
   return {
     kind: 'live-items',
-    result: { ...items, data: limitItemText(items.data, command.textLimit) },
+    result: { ...items, data: items.data.map((item) => limitItemText(item, command.textLimit)) },
   };
 };

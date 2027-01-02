@@ -384,7 +384,7 @@ export const createAgentHq = async (options: IAgentHqOptions): Promise<IAgentHq>
           ...response,
           result: {
             ...response.result,
-            data: limitItemText(response.result.data, command.textLimit),
+            data: response.result.data.map((item) => limitItemText(item, command.textLimit)),
           },
         };
       }

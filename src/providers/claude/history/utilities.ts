@@ -25,7 +25,7 @@ import {
   countLines,
   describeBase64Image,
   keepTextEnd,
-  textPrefix,
+  limitItemText,
   toActivity,
   toWholeFileDiff,
 } from '../../../sessions/index.js';
@@ -561,22 +561,14 @@ export const toClaudeItem = (
   if (!presentation) return null;
   const createdAt = Date.parse(record.timestamp ?? '');
   const time = Number.isFinite(createdAt) ? createdAt : null;
-  const text = fullBody ? presentation.text : textPrefix(presentation.text, MAX_ITEM_TEXT_LENGTH);
-  let remaining = MAX_ITEM_TEXT_LENGTH;
-  let isTruncated = text.length < presentation.text.length;
   // evidence paginates the entire normalized text independently of the row budget
-  const parts = fullBody
-    ? []
-    : presentation.parts.map((part) => {
-        if (part.kind !== 'text') return part.role === 'call' ? { ...part, startedAt: time } : part;
-        const body = textPrefix(part.text, remaining);
-        remaining -= body.length;
-        if (body.length < part.text.length) isTruncated = true;
-        return { ...part, text: body };
-      });
-  return {
+  const item: IHistoryItem = {
     ...presentation,
-    parts,
+    parts: fullBody
+      ? []
+      : presentation.parts.map((part) =>
+          part.kind !== 'text' && part.role === 'call' ? { ...part, startedAt: time } : part,
+        ),
     phase: null,
     nativeId: native.uuid,
     turnId,
@@ -588,10 +580,10 @@ export const toClaudeItem = (
             readInputText(record, queued !== null),
           )
         : nativeProvenance(presentation.kind),
-    text,
-    isTruncated,
+    isTruncated: false,
     createdAt: time,
   };
+  return fullBody ? item : limitItemText(item, MAX_ITEM_TEXT_LENGTH);
 };
 
 // a record's content blocks, without the ones that don't parse

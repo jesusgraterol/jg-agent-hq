@@ -1,6 +1,7 @@
 import { expect, test } from 'vitest';
 
-import { toActivity } from '../../sessions/index.js';
+import { LiveItemsSchema } from '../../contracts/index.js';
+import { limitItemText, toActivity } from '../../sessions/index.js';
 import { LiveItems } from './index.js';
 import { nativeProvenance } from '../../sessions/evidence/index.js';
 
@@ -27,6 +28,9 @@ test('saved text cannot flush complete async choices until the structured metada
       questions: [{ title: 'Choose', options: ['A', 'B'] }],
     },
   };
+  live.put('thread', question, false);
+  const active = live.read('thread').data[0]!;
+  expect(limitItemText(active, 1)).toStrictEqual({ ...question, text: '', state: 'active' });
   live.put('thread', question, true);
   live.reconcile('codex', 'thread', [item]);
   expect(live.read('thread').data).toHaveLength(1);
@@ -108,17 +112,24 @@ test.each(['active', 'uuid', 'body', 'kind', 'type', 'input-turn'])(
       unchanged: true,
     });
     expect(live.read('thread').data).toStrictEqual([
-      { ...output, state: scenario === 'active' ? 'active' : 'awaiting-flush' },
+      scenario === 'active'
+        ? { ...output, text: '', state: 'active' }
+        : { ...output, state: 'awaiting-flush' },
     ]);
   },
 );
 
-test('unchanged live reads avoid copying bodies; append, completion, reconciliation and eviction invalidate the revision', () => {
-  const live = new LiveItems();
+test('one writing transition hides appends from snapshots and notifications until completion', () => {
+  let changes = 0;
+  const live = new LiveItems(() => changes++);
   live.open('thread');
   live.put('thread', item, false);
   const first = live.read('thread');
-  expect(first.unchanged).toBe(false);
+  expect(first.data).toStrictEqual([{ ...item, text: '', state: 'active' }]);
+  for (const chunk of [' world', '😀'.repeat(40_000), 'tail'])
+    live.append('thread', 'turn', 'item', chunk);
+  expect(changes).toBe(2);
+  expect(live.read('thread')).toStrictEqual(first);
   expect(live.read('thread', first.revision)).toStrictEqual({
     revision: first.revision,
     unchanged: true,
@@ -126,22 +137,121 @@ test('unchanged live reads avoid copying bodies; append, completion, reconciliat
     hasGap: false,
     backgroundCommands: 0,
   });
-  live.append('thread', 'turn', 'item', ' world');
-  const appended = live.read('thread', first.revision);
-  expect(appended.data[0]?.text).toBe('hello world');
+  expect(LiveItemsSchema.safeParse(first).success).toBe(true);
+  expect(
+    LiveItemsSchema.safeParse({ ...first, data: [{ ...item, state: 'active' }] }).success,
+  ).toBe(false);
+  const answer = { ...item, text: 'hello world' };
+  live.put('thread', answer, true);
   live.completeTurn('thread', 'turn');
-  const completed = live.read('thread', appended.revision);
-  expect(completed.data[0]?.state).toBe('awaiting-flush');
-  live.reconcile('codex', 'thread', [{ ...item, text: 'hello world' }]);
+  expect(changes).toBe(3);
+  const completed = live.read('thread', first.revision);
+  expect(completed.data).toStrictEqual([{ ...answer, state: 'awaiting-flush' }]);
+  live.reconcile('codex', 'thread', [answer]);
   const flushed = live.read('thread', completed.revision);
   expect(flushed.unchanged).toBe(false);
   expect(flushed.data).toStrictEqual([]);
-  live.markGap('thread');
-  expect(live.read('thread', flushed.revision).hasGap).toBe(true);
-  for (let index = 0; index < 32; index++) live.open(`other-${index}`);
-  expect(live.read('thread', flushed.revision).unchanged).toBe(false);
-  expect(live.read('thread').hasGap).toBe(true);
 });
+
+test.each(['gap', 'turn change', 'eviction', 'clear'])(
+  '%s retires the writing marker without reviving it on a late delta',
+  (reason) => {
+    const live = new LiveItems();
+    live.open('thread');
+    live.put('thread', item, false);
+    const before = live.read('thread');
+    if (reason === 'gap') live.markGap('thread');
+    if (reason === 'turn change') live.startTurn('thread', 'new-turn');
+    if (reason === 'eviction') for (let index = 0; index < 32; index++) live.open('other-' + index);
+    if (reason === 'clear') live.clear();
+    const after = live.read('thread', before.revision);
+    expect(after.unchanged).toBe(false);
+    expect(after.data).toStrictEqual([]);
+    expect(after.hasGap).toBe(reason !== 'turn change');
+    live.append('thread', 'turn', 'item', 'late');
+    expect(live.read('thread')).toStrictEqual(after);
+  },
+);
+
+test('a mixed Claude record keeps real steps and shares one Unicode prose budget only on completion', () => {
+  const live = new LiveItems();
+  const step = toActivity({
+    kind: 'command',
+    label: 'Test',
+    role: 'call',
+    blockIndex: 1,
+    status: 'running',
+    preview: 'a'.repeat(300),
+  });
+  const mixed = {
+    ...item,
+    kind: 'tool' as const,
+    nativeType: 'assistant',
+    text: '',
+    parts: [
+      { kind: 'text' as const, text: 'abc', blockIndex: 0 },
+      step,
+      { kind: 'text' as const, text: '😀xyz', blockIndex: 2 },
+    ],
+  };
+  live.open('thread');
+  live.put('thread', mixed, false);
+  expect(live.read('thread').data).toStrictEqual([{ ...mixed, parts: [step], state: 'active' }]);
+  live.put('thread', mixed, true);
+  const snapshot = live.read('thread');
+  expect(limitItemText(snapshot.data[0]!, 4)).toStrictEqual({
+    ...mixed,
+    isTruncated: true,
+    state: 'awaiting-flush',
+    parts: [
+      mixed.parts[0],
+      { ...step, preview: 'aaaa', isPreviewCut: true },
+      { kind: 'text', blockIndex: 2, text: '' },
+    ],
+  });
+  expect(snapshot.data[0]?.parts).toStrictEqual(mixed.parts);
+  live.reconcile('claude', 'thread', [mixed]);
+  expect(live.read('thread').data).toStrictEqual([]);
+});
+
+test.each(['command', 'read', 'search'] as const)(
+  '%s command deltas update the preview until the cut and keep the writing marker',
+  (kind) => {
+    const live = new LiveItems();
+    const command = toActivity({
+      kind,
+      label: 'Run tests',
+      role: 'step',
+      status: 'running',
+      blockIndex: 0,
+    });
+    live.open('thread');
+    live.put(
+      'thread',
+      {
+        ...item,
+        kind: 'command',
+        nativeType: 'commandExecution',
+        nativeId: 'tool',
+        text: '',
+        parts: [command],
+      },
+      false,
+    );
+    live.put('thread', item, false);
+    const first = live.read('thread');
+    live.append('thread', 'turn', 'tool', 'abc'.repeat(100));
+    const cut = live.read('thread', first.revision);
+    expect(cut.data).toMatchObject([
+      { parts: [{ preview: 'abc'.repeat(85) + 'a', isPreviewCut: true }] },
+      { text: '', state: 'active' },
+    ]);
+    live.append('thread', 'turn', 'tool', 'more');
+    expect(live.read('thread')).toStrictEqual(cut);
+    live.startTurn('thread', 'turn');
+    expect(live.read('thread')).toStrictEqual(cut);
+  },
+);
 
 test('provenance invalidation revises only a retained window with an identifiable user input', () => {
   const live = new LiveItems();
@@ -324,15 +434,26 @@ test('a message its turn ended before the provider finished goes once history ho
   live.completeTurn('thread', 'turn');
   // a page of another turn says nothing about this one
   live.reconcile('claude', 'thread', [{ ...item, nativeId: 'earlier', turnId: 'earlier-turn' }]);
-  expect(live.read('thread').data).toStrictEqual([
-    { ...item, state: 'awaiting-flush' },
-    { ...answer, state: 'awaiting-flush' },
-  ]);
+  expect(live.read('thread').data).toStrictEqual([{ ...answer, state: 'awaiting-flush' }]);
   // the prompt saved before the answer leaves the finished answer waiting for its own copy
   live.reconcile('claude', 'thread', [{ ...item, nativeId: 'prompt', kind: 'user-message' }]);
   expect(live.read('thread').data).toStrictEqual([{ ...answer, state: 'awaiting-flush' }]);
   live.reconcile('claude', 'thread', [answer]);
   expect(live.read('thread').data).toStrictEqual([]);
+});
+
+test('an interrupt ends writing immediately and keeps private capture until that turn is saved', () => {
+  const live = new LiveItems();
+  live.open('thread');
+  live.put('thread', item, false);
+  live.completeTurn('thread', 'turn');
+  const cut = live.read('thread');
+  expect(cut.data).toStrictEqual([]);
+  live.reconcile('codex', 'thread', [{ ...item, turnId: 'other' }]);
+  expect(live.awaitsFlush('thread', 'turn')).toBe(true);
+  live.reconcile('codex', 'thread', [{ ...item, nativeId: 'prompt', kind: 'user-message' }]);
+  expect(live.awaitsFlush('thread', 'turn')).toBe(false);
+  expect(live.read('thread')).toStrictEqual(cut);
 });
 
 test("a turn awaits flush while its window holds a finished item no history page held, and not another turn's", () => {

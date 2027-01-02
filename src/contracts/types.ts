@@ -369,10 +369,26 @@ export const ItemImageSchema = z.object({
     .regex(/^[A-Za-z0-9+/]*={0,2}$/),
 });
 export type IItemImage = z.infer<typeof ItemImageSchema>;
+
+/*
+ * An active agent message reports writing by identity, with empty text and no prose parts.
+ * A finished message replaces it once. Questions remain available in asyncInput.
+ */
 export const LiveItemsSchema = z.object({
   revision: z.number().int().nonnegative(),
   unchanged: z.boolean(),
-  data: z.array(HistoryItemSchema.extend({ state: z.enum(['active', 'awaiting-flush']) })).max(128),
+  data: z
+    .array(
+      HistoryItemSchema.extend({ state: z.enum(['active', 'awaiting-flush']) }).refine(
+        (item) =>
+          item.state !== 'active' ||
+          (item.kind !== 'agent-message' && item.nativeType !== 'assistant') ||
+          (item.text === '' &&
+            !item.isTruncated &&
+            item.parts.every((part) => part.kind !== 'text')),
+      ),
+    )
+    .max(128),
   hasGap: z.boolean(),
   // the commands the session runs in the background, as its provider last reported, 0 for none
   backgroundCommands: z.number().int().nonnegative(),

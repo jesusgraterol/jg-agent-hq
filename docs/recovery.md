@@ -32,6 +32,8 @@ Roll back by restoring an earlier snapshot into a new recovery workspace; never 
 
 ## Package downgrade
 
+Version 14.0.0 changes history, live items and step detail requests. Switch the runtime and its consumers together in either direction. Stop the host first and keep the existing database and `action.key` together. The 13.9.0 storage schema is unchanged. Restart with a matching client and reload history and live snapshots. An interrupted draft cannot be recovered from an in-memory writing marker.
+
 Version 13.0.0 uses the same storage schema as 12.0.1, including the existing action key and host `user_version`; startup accepts that schema without migration or reset. The writing package version is diagnostic. Snapshot capture and restore retain longer managed names under the same schema.
 
 The expanded name contract is still a breaking change for older consumers: 12.x strict schemas reject managed names longer than 32 characters. Before installing 12.x, pause new session creation and naming actions, inventory every managed session using bounded `managed-threads` pages for each workspace, and use 13.x supported `thread-rename` actions to shorten each longer name. Resolve occupied or pending-name conflicts and verify the complete inventory contains no name longer than 32 before switching runtime and consumers together. Renaming retains the managed and native identities. Do not edit the database or stamp, reset storage, or replay session creation to make a downgrade work. Keep the existing database and `action.key` together.

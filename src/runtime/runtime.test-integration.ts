@@ -31,6 +31,8 @@ import { z } from 'zod';
 import {
   installCodexFixture,
   leaveLock,
+  waitForWarmUp,
+  withClaudeRuntime,
   stateLocks,
   writeFixtureControl,
 } from '../../scripts/test-support/index.js';
@@ -225,6 +227,168 @@ test('native continuation pages cover 1024 sessions in order with filter-bound c
     );
   });
 });
+
+test.each(['claude', 'codex'] as const)(
+  '%s live writing survives reconnect without partial text or extra revisions and flushes once',
+  async (provider) => {
+    await withClaudeRuntime(async (fixture) => {
+      await waitForWarmUp(fixture.runtime);
+      const { workspaceRoot, root, runtime, request } = fixture;
+      const { runtimeEpoch } = (await request({ kind: 'status' })).result;
+      const create = await request({
+        kind: 'action',
+        action: {
+          id: randomUUID(),
+          runtimeEpoch,
+          command: { kind: 'thread-create', provider, workspaceRoot, name: 'writing' },
+        },
+      });
+      const threadId = create.result.threadId!;
+      const waitForAction = async (actionId: string) => {
+        const settled = await request({
+          kind: 'action-wait',
+          actionId,
+          until: 'settled',
+          timeoutMs: 5000,
+        });
+        expect(settled.result.receipt?.delivery).toBe('acknowledged');
+      };
+      await waitForAction(create.result.id);
+      if (provider === 'claude') await fixture.control({ holdTurn: true });
+      else await writeFixtureControl(root, 'control.json', { holdTurn: true });
+      const sent = await request({
+        kind: 'action',
+        action: {
+          id: randomUUID(),
+          runtimeEpoch,
+          command: {
+            kind: 'message',
+            threadId,
+            input: { kind: 'text', text: 'Check this change' },
+          },
+        },
+      });
+      await waitForAction(sent.result.id);
+      const thread = async () => (await request({ kind: 'managed-thread', threadId })).result!;
+      await expect.poll(async () => (await thread()).activeTurnId).toBeTruthy();
+      const current = await thread();
+      const nativeId = current.nativeId!,
+        turnId = current.activeTurnId!;
+      const snapshot = async () => (await runtime.request({ kind: 'live-items', threadId })).result;
+      const output = async () =>
+        (await snapshot()).data.filter((entry) => entry.kind === 'agent-message');
+      const messageId = 'message-1';
+      if (provider === 'claude')
+        await fixture.control({
+          holdTurn: true,
+          frameBatch: {
+            id: 'start',
+            frames: [
+              {
+                type: 'stream_event',
+                event: { type: 'message_start', message: { id: messageId } },
+              },
+              {
+                type: 'stream_event',
+                event: { type: 'content_block_start', index: 0, content_block: { type: 'text' } },
+              },
+            ],
+          },
+        });
+      await expect
+        .poll(output)
+        .toMatchObject([{ state: 'active', text: '', isTruncated: false, parts: [] }]);
+      const before = await snapshot();
+      const marker = before.data.find((entry) => entry.kind === 'agent-message')!;
+      expect(marker.turnId).toBe(turnId);
+      const chunks = ['private', ' draft', '😀'.repeat(250)];
+      if (provider === 'claude') {
+        await fixture.control({
+          holdTurn: true,
+          frameBatch: {
+            id: 'append',
+            frames: chunks.map((text) => ({
+              type: 'stream_event',
+              event: { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text } },
+            })),
+          },
+        });
+        await expect
+          .poll(async () => await readFile(join(root, 'claude-calls.jsonl'), 'utf8'))
+          .toContain('"batch":"append"');
+      } else {
+        await writeFixtureControl(root, 'control.json', {
+          holdTurn: true,
+          emitOnce: true,
+          emit: chunks.map((delta) => ({
+            method: 'item/agentMessage/delta',
+            params: { threadId: nativeId, turnId, itemId: marker.nativeId, delta },
+          })),
+        });
+        await request({ kind: 'models', provider });
+      }
+      // a fresh IPC connection reconstructs the current status even without an intervening visible event
+      expect((await request({ kind: 'live-items', threadId })).result).toStrictEqual(before);
+      expect(
+        (await request({ kind: 'live-items', threadId, afterRevision: before.revision })).result,
+      ).toMatchObject({
+        revision: before.revision,
+        unchanged: true,
+        data: [],
+      });
+      const text = 'The checks passed.';
+      const id = provider === 'claude' ? randomUUID() : marker.nativeId;
+      const item = { type: 'agentMessage', id, text };
+      if (provider === 'claude') {
+        await fixture.control({
+          release: true,
+          releaseOnce: true,
+          holdResult: true,
+          frames: [
+            {
+              type: 'assistant',
+              uuid: id,
+              message: { id: messageId, role: 'assistant', content: [{ type: 'text', text }] },
+            },
+          ],
+        });
+      } else {
+        await writeFixtureControl(root, 'control.json', {
+          holdTurn: true,
+          emitOnce: true,
+          emit: [{ method: 'item/completed', params: { threadId: nativeId, turnId, item } }],
+        });
+        await request({ kind: 'models', provider });
+      }
+      await expect.poll(output).toMatchObject([{ nativeId: id, text, state: 'awaiting-flush' }]);
+      expect((await snapshot()).revision).toBe(before.revision + 1);
+      if (provider === 'claude') await fixture.control({ releaseResult: true });
+      else {
+        await writeFixtureControl(root, 'control.json', {
+          items: [{ turnId, item }],
+          releaseThreadId: nativeId,
+        });
+        await request({ kind: 'skills', provider, workspaceRoot });
+      }
+      await expect.poll(async () => (await thread()).activeTurnId).toBeNull();
+      const saved = await request({
+        kind: 'items',
+        provider,
+        workspaceRoot,
+        nativeId,
+        textLimit: 3,
+      });
+      expect(saved.result.data.filter((row) => row.kind === 'agent-message')).toMatchObject([
+        { nativeId: id, text: 'The', isTruncated: true },
+      ]);
+      expect(await output()).toStrictEqual([]);
+      const full = await request({ kind: 'items', provider, workspaceRoot, nativeId });
+      expect(full.result.data.filter((row) => row.kind === 'agent-message')).toMatchObject([
+        { nativeId: id, text, isTruncated: false },
+      ]);
+    });
+  },
+);
 
 test('authorized native history is re-read after a delayed flush and large frames are bounded for display', async () => {
   await withRuntime(async ({ root, workspaceRoot, control, request }) => {

@@ -147,7 +147,7 @@ test('a live-items long-poll answers a changed window at once, waits for the nex
     const thread = (await fixture.runtime.request({ kind: 'managed-thread', threadId })).result!;
     await expect
       .poll(async () => (await fixture.runtime.request({ kind: 'live-items', threadId })).result)
-      .toMatchObject({ data: [{ text: 'Live response', state: 'active' }] });
+      .toMatchObject({ data: [{ kind: 'agent-message', text: '', parts: [], state: 'active' }] });
     const current = (await fixture.runtime.request({ kind: 'live-items', threadId })).result;
     const item = current.data[0]!;
     // the next Codex request makes the fixture stream more text into the running item
@@ -177,11 +177,30 @@ test('a live-items long-poll answers a changed window at once, waits for the nex
     await fixture.runtime.request({ kind: 'status' });
     expect(progress.isSettled).toBe(false);
     await fixture.runtime.request({ kind: 'models', provider: 'codex' });
+    expect((await fixture.runtime.request({ kind: 'live-items', threadId })).result).toStrictEqual(
+      current,
+    );
+    expect(progress.isSettled).toBe(false);
+    await writeFixtureControl(fixture.root, 'control.json', {
+      holdTurn: true,
+      emitOnce: true,
+      emit: [
+        {
+          method: 'item/completed',
+          params: {
+            threadId: thread.nativeId,
+            turnId: item.turnId,
+            item: { type: 'agentMessage', id: item.nativeId, text: 'Live response and more' },
+          },
+        },
+      ],
+    });
+    await fixture.runtime.request({ kind: 'models', provider: 'codex' });
     const changed = (await waiting).result;
     expect(changed.unchanged).toBe(false);
     expect(changed.revision).toBeGreaterThan(current.revision);
     expect(changed.data).toEqual([
-      expect.objectContaining({ text: 'Live', isTruncated: true, state: 'active' }),
+      expect.objectContaining({ text: 'Live', isTruncated: true, state: 'awaiting-flush' }),
     ]);
     expect(
       (await fixture.runtime.request({ kind: 'live-items', threadId })).result.data[0]?.text,
