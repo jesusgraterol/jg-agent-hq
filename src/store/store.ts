@@ -49,6 +49,7 @@ export const createStore = async (
   let readyResolve: () => void = () => undefined;
   let readyReject: (error: unknown) => void = () => undefined;
   let storage: IStorageDescriptor | undefined;
+  let onFailure: ((error: Exception) => void) | undefined;
   // the highest session transition sequence the worker reported, and who hears of a new one
   let transitionSequence = 0;
   let onTransition: (() => void) | undefined;
@@ -57,6 +58,7 @@ export const createStore = async (
     readyReject = reject;
   });
   const fail = (cause: unknown): void => {
+    if (!isAvailable) return;
     isAvailable = false;
     const error = new Exception(`The HQ store failed: ${extractMessage(cause)}`, {
       code: 'JG_AGENT_HQ_STORE_FAILED',
@@ -65,6 +67,7 @@ export const createStore = async (
     });
     readyReject(error);
     pending.rejectAll(error);
+    onFailure?.(error);
   };
   worker.on('message', (response: IStoreResponse) => {
     if (response.kind === 'ready') {
@@ -100,13 +103,18 @@ export const createStore = async (
     else pending.resolve(response.id, response.result);
   });
   worker.once('error', fail);
-  worker.once('exit', (code) =>
+  worker.once('exit', (code) => {
+    // a clean exit follows the acknowledged close message
+    if (closing && code === 0 && pending.size === 0) {
+      isAvailable = false;
+      return;
+    }
     fail(
       new Exception(`The HQ store failed: worker exited (${code})`, {
         code: 'JG_AGENT_HQ_STORE_FAILED',
       }),
-    ),
-  );
+    );
+  });
   const timer = setTimeout(
     () =>
       fail(
@@ -180,12 +188,16 @@ export const createStore = async (
         { kind: 'call', id: admit(), model, method: String(method), args },
         model === 'snapshot' ? undefined : 5000,
       )) as IStoreResult<typeof model, typeof method>,
+    onFailure: (listener) => {
+      onFailure = listener;
+    },
     onTransition: (listener) => {
       onTransition = listener;
     },
     close: (): Promise<void> =>
       (closing ??= (async () => {
         try {
+          if (!isAvailable) return;
           await send({ kind: 'close', id: admit() }, 5000);
           await exited;
         } finally {

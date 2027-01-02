@@ -4,6 +4,8 @@ Hosts can prepare their own supported schema through `initializeHostStorage` bef
 
 The runtime supplies local capture, encrypted packing and offline restore primitives, each of which inspects the complete snapshot. The Node signatures and inventory contract live in [the API reference](../api/README.md#snapshot-and-restore).
 
+If the SQLite worker dies, the host should let the failed runtime finish closing and exit with an error. Loss after startup can leave the runtime lock in place because the worker cannot confirm release of durable controls. Use the existing [runtime ownership checks](../api/README.md#lock-lifecycle) before restarting. Never remove the lock to force a restart.
+
 ## Capture
 
 Capture runs while agents keep working, under the state root's `snapshot` lock. Keep the host's own connections from writing host tables until capture resolves. Capture includes committed WAL data, application tables and action.key.

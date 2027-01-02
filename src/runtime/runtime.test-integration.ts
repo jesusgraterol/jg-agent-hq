@@ -19,6 +19,7 @@ import { basename, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { setTimeout as wait } from 'node:timers/promises';
 import { promisify } from 'node:util';
+import type { Worker } from 'node:worker_threads';
 import { expectToRejectCode } from 'jg-exception/testing';
 import { hasErrorCode } from 'jg-exception';
 import { acquireLock, inspectLock } from 'jg-locks';
@@ -1309,6 +1310,64 @@ test('unverifiable owners and linked database files are never reclaimed or follo
     await rm(root, { recursive: true, force: true });
   }
 });
+
+test.each(['startup', 'error then exit', 'exit'])(
+  'SQLite worker loss during %s shuts down the runtime and preserves unconfirmed ownership',
+  async (mode) => {
+    const root = await mkdtemp(join(tmpdir(), 'jg-hq-worker-'));
+    const stateRoot = join(root, 'state');
+    let runtime: IAgentHq | undefined;
+    let worker: Worker | undefined;
+    const capture = (started: Worker) => {
+      worker = started;
+    };
+    try {
+      vi.stubEnv('PATH', root);
+      process.once('worker', capture);
+      const start = createAgentHq({
+        stateRoot,
+        allowedRoots: [root],
+        initializeHostStorage: async () => {
+          if (!worker) throw new Error('Missing SQLite worker');
+          if (mode === 'startup') await worker.terminate();
+        },
+      });
+      if (mode === 'startup') {
+        await expectToRejectCode(start, 'JG_AGENT_HQ_STORE_FAILED', 'The HQ store failed');
+        expect(await readdir(stateLocks(stateRoot).root)).toStrictEqual([]);
+      } else {
+        runtime = await start;
+        if (!worker) throw new Error('Missing SQLite worker');
+        const cause = new Error('injected worker failure');
+        if (mode === 'error then exit') {
+          const pending = runtime.request({ kind: 'suggest-thread-name', topic: 'Worker loss' });
+          worker.emit('error', cause);
+          await expectToRejectCode(pending, 'JG_AGENT_HQ_STORE_FAILED', cause.message);
+        }
+        await worker.terminate();
+        await expectToRejectCode(
+          runtime.request({ kind: 'status' }),
+          'JG_AGENT_HQ_RUNTIME_NOT_RUNNING',
+        );
+        await expectToRejectCode(runtime.closed, 'JG_AGENT_HQ_STORE_FAILED', 'The HQ store failed');
+        if (mode === 'error then exit')
+          await expect(runtime.closed).rejects.toMatchObject({ cause });
+        await expectToRejectCode(runtime.close(), 'JG_AGENT_HQ_STORE_FAILED');
+        // the worker cannot confirm releaseControls after admission has opened
+        expect(await inspectLock('runtime', stateLocks(stateRoot))).toMatchObject({
+          state: 'held',
+          owner: { pid: process.pid, nonce: runtime.runtimeEpoch },
+        });
+      }
+      expect(await readdir(stateRoot)).not.toContain('hq.sock');
+    } finally {
+      process.off('worker', capture);
+      await runtime?.close().catch(() => undefined);
+      vi.unstubAllEnvs();
+      await rm(root, { recursive: true, force: true });
+    }
+  },
+);
 
 test('a corrupt SQLite file fails worker startup without deleting stored content or retaining a live owner', async () => {
   const root = await mkdtemp(join(tmpdir(), 'jg-hq-database-'));

@@ -1,3 +1,5 @@
+import type { Exception } from 'jg-exception';
+
 import type { IErrorKind } from '../contracts/index.js';
 import type { ClaudeHistoryModel } from '../providers/claude/history/index.js';
 import type { IStorageDescriptor } from '../storage/index.js';
@@ -92,6 +94,8 @@ export type IStore = {
     method: TMethod,
     ...args: IStoreArguments<TModel, TMethod>
   ): Promise<IStoreResult<TModel, TMethod>>;
+  /** Reports unexpected worker loss once, separately from individual request failures. */
+  onFailure(listener: (error: Exception) => void): void;
   /** Calls the listener after each worker call that recorded a new session transition. */
   onTransition(listener: () => void): void;
   /**

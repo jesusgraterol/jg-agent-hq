@@ -116,6 +116,7 @@ export type IAgentHq = {
   stateRoot: string;
   // the epoch this runtime binds each action and IPC request to, as `status` reports it
   readonly runtimeEpoch: string;
+  // rejects with JG_AGENT_HQ_STORE_FAILED after shutdown if the SQLite worker dies
   closed: Promise<void>;
   /**
    * Performs a validated local command; native failures may retain diagnostic context. A deletion
@@ -146,6 +147,7 @@ export type IAgentHq = {
    * Closes owned resources before releasing the runtime lock.
    * @returns A promise resolved after confirmed resource shutdown and lock release.
    * @throws
+   * - JG_AGENT_HQ_STORE_FAILED: The HQ store failed
    * - JG_AGENT_HQ_TRANSPORT_FAILED: The HQ transport failed
    * - JG_AGENT_HQ_ACTION_CONFLICT: The HQ action conflicts with its recorded state
    * - JG_AGENT_HQ_RUNTIME_OWNER_UNVERIFIABLE: The HQ runtime owner is unverifiable

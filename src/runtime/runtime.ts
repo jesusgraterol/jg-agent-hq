@@ -90,6 +90,8 @@ export const createAgentHq = async (options: IAgentHqOptions): Promise<IAgentHq>
   let registry: ReturnType<typeof createProviderRegistry> | undefined;
   let ipc: Awaited<ReturnType<typeof createIpcServer>> | undefined;
   let actionKey: Uint8Array;
+  let storeFailure: Exception | undefined;
+  let stopAfterFailure: (() => void) | undefined;
   try {
     // a runtime that stopped without releasing the state root left its snapshot lock and socket
     if (ownership.previous) {
@@ -99,7 +101,12 @@ export const createAgentHq = async (options: IAgentHqOptions): Promise<IAgentHq>
     const databasePath = await prepareDatabase(stateRoot);
     actionKey = await prepareActionKey(stateRoot, databasePath);
     store = await createStore(databasePath, ownership.epoch, actionKey);
+    store.onFailure((error) => {
+      storeFailure = error;
+      stopAfterFailure?.();
+    });
     await parsed.data.initializeHostStorage?.(structuredClone(store.storage));
+    if (storeFailure) throw storeFailure;
     registry = createProviderRegistry(
       [
         createCodexProviderFactory(codexExtraSkillRoots, parsed.data.codexDaemonLauncher ?? []),
@@ -196,13 +203,10 @@ export const createAgentHq = async (options: IAgentHqOptions): Promise<IAgentHq>
         actions.waits.close();
         actions.polls.close();
         // the warm-up stops at once, and host work closes before it is awaited
-        const warmUpStopped = warmUp?.close();
-        await browser.close();
-        await warmUpStopped;
-        await claudeAgents.close();
-        const results = await Promise.allSettled([ipc?.close(), actions.close()]);
-        const storeCleanup = await Promise.allSettled([projection.close()]);
-        results.push(...storeCleanup);
+        const results = await Promise.allSettled([warmUp?.close(), browser.close()]);
+        results.push(...(await Promise.allSettled([claudeAgents.close()])));
+        results.push(...(await Promise.allSettled([ipc?.close(), actions.close()])));
+        results.push(...(await Promise.allSettled([projection.close()])));
         const failure = results.find((result) => result.status === 'rejected');
         if (failure?.status === 'rejected')
           throw new Exception(`The HQ transport failed: ${extractMessage(failure.reason)}`, {
@@ -212,12 +216,19 @@ export const createAgentHq = async (options: IAgentHqOptions): Promise<IAgentHq>
           });
         await ownership.release();
         storage.dispose();
+        if (storeFailure) throw storeFailure;
         resolveClosed();
       } catch (error) {
-        rejectClosed(error);
-        throw error;
+        const failure = storeFailure ?? error;
+        rejectClosed(failure);
+        throw failure;
       }
     })());
+
+  const stopInBackground = () => {
+    // the owner observes failures through closed, including shutdown during maintenance
+    void storage.background(close).catch(() => undefined);
+  };
 
   const handleRequest = async (input: IHqRequestInput): Promise<IHqResponse> => {
     const result = HqRequestSchema.safeParse(input);
@@ -241,9 +252,7 @@ export const createAgentHq = async (options: IAgentHqOptions): Promise<IAgentHq>
           },
         };
       case 'stop': {
-        setImmediate(() => {
-          void storage.background(close).catch(() => undefined);
-        });
+        setImmediate(stopInBackground);
         return { kind: 'stop', result: { accepted: true, runtimeEpoch: ownership.epoch } };
       }
       case 'capabilities': {
@@ -388,10 +397,13 @@ export const createAgentHq = async (options: IAgentHqOptions): Promise<IAgentHq>
     storage.run(() => handleRequest(input)) as Promise<IHqResponseOf<TCommand['kind']>>;
   try {
     ipc = await createIpcServer(join(stateRoot, CONTROL_SOCKET), ownership.epoch, request);
+    if (storeFailure) throw storeFailure;
   } catch (error) {
     await close();
     throw error;
   }
+  // startup owns cleanup until IPC is assigned. Respect an active host maintenance callback.
+  stopAfterFailure = stopInBackground;
   const snapshotContext = {
     stateRoot,
     actionKeyHash: hashValue(actionKey),
