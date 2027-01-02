@@ -271,6 +271,29 @@ export const ActivitySchema = z.object({
   role: z.enum(['step', 'call', 'result']),
   callId: z.string().min(1).max(4096).nullable(),
   kind: z.enum(['command', 'read', 'edit', 'search', 'tool', 'other']),
+  skill: z.string().min(1).max(MAX_ACTIVITY_TEXT_LENGTH).optional(),
+  // operator questions and the native reply are independent of activity preview truncation
+  questions: z
+    .array(
+      z.object({
+        question: z.string().min(1).max(4096),
+        header: z.string().max(256).optional(),
+        options: z
+          .array(
+            z.object({
+              label: z.string().min(1).max(8192),
+              description: z.string().max(8192).optional(),
+            }),
+          )
+          .max(32)
+          .default([]),
+        multiSelect: z.boolean().optional(),
+      }),
+    )
+    .min(1)
+    .max(32)
+    .optional(),
+  answer: z.string().max(MAX_ITEM_TEXT_LENGTH).optional(),
   label: z.string().min(1).max(MAX_ACTIVITY_TEXT_LENGTH),
   command: z.string().max(MAX_ACTIVITY_TEXT_LENGTH).nullable(),
   path: z.string().max(4096).nullable(),

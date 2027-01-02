@@ -15,6 +15,7 @@ import { isPathWithin } from 'jg-fs';
 import { z } from 'zod';
 
 import {
+  ActivitySchema,
   MAX_ITEM_IMAGES,
   MAX_ITEM_TEXT_LENGTH,
   type IActivity,
@@ -392,11 +393,27 @@ const readInputText = (record: IRecord, isQueuedInput = false): string | null =>
   return text === null || isQueuedInput ? text : (readCommandText(text) ?? text);
 };
 
+const SkillInputSchema = z.object({ skill: ActivitySchema.shape.skill.unwrap() });
+const QuestionInputSchema = z.object({ questions: ActivitySchema.shape.questions.unwrap() });
+// Claude records answers separately, sometimes on the other side of a history page boundary.
+const ANSWER_PREFIX =
+  /^(?:(?:The user|User) (?:has )?answered(?: your questions)?|Your questions have been answered): "/u;
+
 /** Keeps unknown tool inputs out of the row, including passwords passed to custom tools. */
 const toCall = (block: IBlock, blockIndex: number): IActivity => {
   const name = block.name ?? 'Tool';
   const input = ToolInputSchema.safeParse(block.input).data;
   const base = { blockIndex, callId: block.id ?? null, role: 'call', status: 'running' } as const;
+  if (name === 'Skill') {
+    const skill = SkillInputSchema.safeParse(block.input);
+    const call = toActivity({ ...base, kind: 'tool', label: name });
+    return skill.success ? { ...call, skill: skill.data.skill } : call;
+  }
+  if (name === 'AskUserQuestion') {
+    const question = QuestionInputSchema.safeParse(block.input);
+    const call = toActivity({ ...base, kind: 'tool', label: name });
+    return question.success ? { ...call, questions: question.data.questions } : call;
+  }
   if (name === 'Bash')
     return toActivity({
       ...base,
@@ -464,19 +481,22 @@ const toPresentation = (
     } else if (!isQueuedInput && block?.type === 'tool_result') {
       const change = patch ? toFileChange(patch) : null;
       const preview = change?.text ?? toResultText(block);
+      const result = toActivity({
+        blockIndex,
+        role: 'result',
+        callId: block.tool_use_id ?? null,
+        kind: change ? 'edit' : 'tool',
+        status: 'completed',
+        label: patch ? 'Edit ' + patch.filePath : 'Tool result',
+        path: patch?.filePath ?? null,
+        files: change?.files ?? [],
+        outcome: block.is_error ? 'failed' : 'succeeded',
+        preview,
+      });
       parts.push(
-        toActivity({
-          blockIndex,
-          role: 'result',
-          callId: block.tool_use_id ?? null,
-          kind: change ? 'edit' : 'tool',
-          status: 'completed',
-          label: patch ? 'Edit ' + patch.filePath : 'Tool result',
-          path: patch?.filePath ?? null,
-          files: change?.files ?? [],
-          outcome: block.is_error ? 'failed' : 'succeeded',
-          preview,
-        }),
+        preview.length <= MAX_ITEM_TEXT_LENGTH && ANSWER_PREFIX.test(preview)
+          ? { ...result, answer: preview }
+          : result,
       );
       if (fullBody) lines.push(preview);
     } else {

@@ -173,6 +173,31 @@ test.each(['gap', 'turn change', 'eviction', 'clear'])(
   },
 );
 
+test('keeps each provisional tool start through reordered Claude wrappers and reconnect', () => {
+  const live = new LiveItems();
+  const call = (callId: string, startedAt: number, blockIndex: number) =>
+    toActivity({
+      kind: 'tool',
+      label: 'Read',
+      role: 'call',
+      callId,
+      startedAt,
+      blockIndex,
+      status: 'running',
+    });
+  const record = { ...item, kind: 'tool' as const, nativeType: 'assistant', text: '' };
+  live.open('thread');
+  live.put('thread', { ...record, nativeId: 'a', parts: [call('one', 10, 2)] }, false);
+  live.put('thread', { ...record, nativeId: 'b', parts: [call('two', 20, 4)] }, false);
+  live.put('thread', { ...record, parts: [call('two', 30, 0), call('one', 30, 1)] }, true, [
+    'a',
+    'b',
+  ]);
+  expect(live.read('thread').data).toMatchObject([
+    { nativeId: 'item', parts: [call('two', 20, 0), call('one', 10, 1)] },
+  ]);
+});
+
 test('a mixed Claude record keeps real steps and shares one Unicode prose budget only on completion', () => {
   const live = new LiveItems();
   const step = toActivity({

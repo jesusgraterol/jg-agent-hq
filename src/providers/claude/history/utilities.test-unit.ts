@@ -31,6 +31,44 @@ const presented = (record: IRecord) => {
   );
 };
 
+test('only a Skill call exposes its validated name, without arguments', () => {
+  const use = (name: string, skill: unknown) => ({
+    type: 'tool_use',
+    name,
+    input: { skill, args: 'private' },
+  });
+  const steps = toClaudeItem(
+    assistant([use('Skill', 'jg-review'), use('Skill', 42), use('Other', 'jg-review')]),
+    'turn',
+  )!.parts;
+  expect(steps[0]).toMatchObject({ skill: 'jg-review' });
+  for (const step of steps.slice(1)) expect(step).not.toHaveProperty('skill');
+  expect(JSON.stringify(steps)).not.toContain('private');
+});
+
+test('keeps Claude question choices and replies outside activity preview limits', () => {
+  const question = 'Which ' + 'option '.repeat(64) + '?';
+  const questions = [{ question, options: [{ label: 'One' }, { label: 'Two' }] }];
+  const input = { questions, ignored: 'unrelated' };
+  const call = (name: string, args: unknown) => ({ type: 'tool_use', name, input: args });
+  const record = assistant([
+    call('AskUserQuestion', input),
+    call('Other', input),
+    call('AskUserQuestion', { questions: [] }),
+    call('AskUserQuestion', { questions: [{ question: '' }] }),
+  ]);
+  const steps = toClaudeItem(record, 'turn')!.parts;
+  expect(steps[0]).toMatchObject({ questions });
+  for (const step of steps.slice(1)) expect(step).not.toHaveProperty('questions');
+  expect(JSON.stringify(steps)).not.toContain('unrelated');
+  const answer = 'User has answered your questions: "' + question + '"="One".';
+  const result = toClaudeItem(user([{ type: 'tool_result', content: answer }]), 'turn');
+  expect(result?.parts[0]).toMatchObject({ answer, isPreviewCut: true });
+  expect(
+    toClaudeItem(user([{ type: 'tool_result', content: 'a'.repeat(300) }]), 'turn')?.parts[0],
+  ).not.toHaveProperty('answer');
+});
+
 test.each([
   [
     'plain invocation',

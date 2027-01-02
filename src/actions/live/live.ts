@@ -108,13 +108,27 @@ export class LiveItems {
       };
       this.__threads.set(nativeId, thread);
     }
+    // Claude final wrappers can reorder and renumber provisional blocks.
+    const starts = replacedIds.length > 0 ? new Map<string, number>() : null;
     for (const id of replacedIds) {
       const replacedKey = JSON.stringify([item.turnId, id]);
       const preview = thread.items.get(replacedKey);
       if (!preview || preview.isComplete) continue;
+      for (const part of preview.item.parts)
+        if (part.kind !== 'text' && part.callId !== null && part.startedAt !== null)
+          starts?.set(part.callId, part.startedAt);
       this.__bytes -= preview.bytes;
       thread.items.delete(replacedKey);
     }
+    if (starts?.size)
+      item = {
+        ...item,
+        parts: item.parts.map((part) =>
+          part.kind === 'text' || part.callId === null
+            ? part
+            : { ...part, startedAt: starts.get(part.callId) ?? part.startedAt },
+        ),
+      };
     thread.revision = this.__change();
     const key = JSON.stringify([item.turnId, item.nativeId]);
     const previous = thread.items.get(key);

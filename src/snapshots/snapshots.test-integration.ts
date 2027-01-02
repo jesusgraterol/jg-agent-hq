@@ -54,21 +54,146 @@ const readManifest = async (directory: string) =>
     .split('\n')
     .map((line) => z.record(z.string(), z.unknown()).parse(JSON.parse(line)));
 
-test('WAL-aware capture includes host tables and key but no plan files; offline restore requires new roots and starts without providers', async () => {
-  await withClaudeRuntime(async ({ runtime, root, workspaceRoot, stateRoot }) => {
-    // plan files in a workspace are never captured
-    await mkdir(join(workspaceRoot, 'selected-plan'));
-    await writeFile(join(workspaceRoot, 'selected-plan', 'plan.md'), '# Selected plan\n');
-    const host = new DatabaseSync(runtime.storage.databasePath);
-    try {
-      host.exec(
-        'PRAGMA wal_autocheckpoint = 0; CREATE TABLE app_note (id INTEGER PRIMARY KEY, body TEXT NOT NULL) STRICT; PRAGMA user_version = 37',
-      );
-      host.prepare('INSERT INTO app_note VALUES (?, ?)').run(1, 'Committed in WAL');
-      expect((await lstat(runtime.storage.databasePath + '-wal')).size).toBeGreaterThan(0);
+// capture and restore start two cold runtime workers and verify both lifetimes
+test(
+  'WAL-aware capture includes host tables and key but no plan files; offline restore requires new roots and starts without providers',
+  { timeout: 15_000 },
+  async () => {
+    await withClaudeRuntime(async ({ runtime, root, workspaceRoot, stateRoot }) => {
+      // plan files in a workspace are never captured
+      await mkdir(join(workspaceRoot, 'selected-plan'));
+      await writeFile(join(workspaceRoot, 'selected-plan', 'plan.md'), '# Selected plan\n');
+      const host = new DatabaseSync(runtime.storage.databasePath);
+      try {
+        host.exec(
+          'PRAGMA wal_autocheckpoint = 0; CREATE TABLE app_note (id INTEGER PRIMARY KEY, body TEXT NOT NULL) STRICT; PRAGMA user_version = 37',
+        );
+        host.prepare('INSERT INTO app_note VALUES (?, ?)').run(1, 'Committed in WAL');
+        expect((await lstat(runtime.storage.databasePath + '-wal')).size).toBeGreaterThan(0);
+        const snapshot = await runtime.createSnapshot(join(root, 'snapshot'));
+        expect(snapshot).toMatchObject({
+          header: { sourceStateRoot: stateRoot, sourceAllowedRoots: [workspaceRoot] },
+        });
+        expect((await readdir(snapshot.directory)).sort()).toStrictEqual([
+          'action.key',
+          'complete.json',
+          'hq.sqlite',
+          'manifest.jsonl',
+        ]);
+        expect((await readManifest(snapshot.directory)).map((entry) => entry.kind)).toStrictEqual([
+          'header',
+          'database',
+          'action-key',
+        ]);
+        expect(await readFile(join(snapshot.directory, 'action.key'))).toStrictEqual(
+          await readFile(join(stateRoot, 'action.key')),
+        );
+        for (const name of ['.runtime', 'hq.sock'])
+          await expect(lstat(join(snapshot.directory, name))).rejects.toMatchObject({
+            code: 'ENOENT',
+          });
+        const restored = await restoreHqSnapshot({
+          snapshotDirectory: snapshot.directory,
+          destination: join(root, 'recovery'),
+        });
+        // restore inspects the snapshot again and finds it as capture reported it
+        expect(restored).toStrictEqual({ ...snapshot, stateRoot: join(root, 'recovery', 'state') });
+        expect((await readdir(join(root, 'recovery'))).sort()).toStrictEqual([
+          'recovered.json',
+          'recovery.jsonl',
+          'state',
+        ]);
+        expect((await lstat(restored.stateRoot)).mode & 0o777).toBe(0o700);
+        expect((await lstat(join(restored.stateRoot, 'action.key'))).mode & 0o777).toBe(0o600);
+        const reopened = await createAgentHq({
+          stateRoot: restored.stateRoot,
+          allowedRoots: [workspaceRoot],
+        });
+        try {
+          const status = await reopened.request({ kind: 'status' });
+          expect(status).toMatchObject({
+            kind: 'status',
+            result: {
+              providers: [
+                { provider: 'codex', state: 'idle' },
+                { provider: 'claude', state: 'idle' },
+              ],
+            },
+          });
+          const db = new DatabaseSync(reopened.storage.databasePath);
+          try {
+            expect(db.prepare('SELECT body FROM app_note').get()?.body).toBe('Committed in WAL');
+            expect(db.prepare('PRAGMA user_version').get()?.user_version).toBe(37);
+          } finally {
+            db.close();
+          }
+        } finally {
+          await reopened.close();
+        }
+      } finally {
+        host.close();
+      }
+    });
+  },
+);
+
+// the restored runtime starts a second worker and rebuilds its index from disk
+test(
+  'a snapshot leaves out the Claude history index and keeps host rowids; a restored runtime rebuilds the index from the transcripts',
+  { timeout: 15_000 },
+  async () => {
+    await withClaudeRuntime(async ({ runtime, root, workspaceRoot, transcript, request }) => {
+      const nativeId = randomUUID();
+      const question = claudeRecord(workspaceRoot, nativeId, { text: 'Kept in the transcript' });
+      await writeFile(transcript(nativeId), `${JSON.stringify(question)}\n`);
+      expect(
+        await request({ kind: 'threads', providers: ['claude'], workspaceRoots: [workspaceRoot] }),
+      ).toMatchObject({
+        kind: 'threads',
+        result: { data: [{ nativeId }] },
+      });
+      // a host table without an integer key, whose rowids a plain VACUUM would renumber
+      const host = new DatabaseSync(runtime.storage.databasePath);
+      try {
+        host.exec('CREATE TABLE app_event (body TEXT NOT NULL) STRICT');
+        for (const body of ['first', 'second', 'third'])
+          host.prepare('INSERT INTO app_event (body) VALUES (?)').run(body);
+        host.prepare('DELETE FROM app_event WHERE body = ?').run('second');
+      } finally {
+        host.close();
+      }
+      const readState = (databasePath: string) => {
+        const database = new DatabaseSync(databasePath, { readOnly: true });
+        try {
+          return {
+            ...database
+              .prepare(
+                'SELECT (SELECT count(*) FROM agent_hq_claude_file) AS files, (SELECT count(*) FROM agent_hq_claude_entry) AS entries',
+              )
+              .get(),
+            events: database
+              .prepare('SELECT rowid, body FROM app_event ORDER BY rowid')
+              .all()
+              .map((row) => ({ ...row })),
+          };
+        } finally {
+          database.close();
+        }
+      };
+      const events = [
+        { rowid: 1, body: 'first' },
+        { rowid: 3, body: 'third' },
+      ];
+      expect(readState(runtime.storage.databasePath)).toStrictEqual({
+        files: 1,
+        entries: 1,
+        events,
+      });
       const snapshot = await runtime.createSnapshot(join(root, 'snapshot'));
-      expect(snapshot).toMatchObject({
-        header: { sourceStateRoot: stateRoot, sourceAllowedRoots: [workspaceRoot] },
+      expect(readState(join(snapshot.directory, 'hq.sqlite'))).toStrictEqual({
+        files: 0,
+        entries: 0,
+        events,
       });
       expect((await readdir(snapshot.directory)).sort()).toStrictEqual([
         'action.key',
@@ -76,153 +201,42 @@ test('WAL-aware capture includes host tables and key but no plan files; offline 
         'hq.sqlite',
         'manifest.jsonl',
       ]);
-      expect((await readManifest(snapshot.directory)).map((entry) => entry.kind)).toStrictEqual([
-        'header',
-        'database',
-        'action-key',
-      ]);
-      expect(await readFile(join(snapshot.directory, 'action.key'))).toStrictEqual(
-        await readFile(join(stateRoot, 'action.key')),
-      );
-      for (const name of ['.runtime', 'hq.sock'])
-        await expect(lstat(join(snapshot.directory, name))).rejects.toMatchObject({
-          code: 'ENOENT',
-        });
       const restored = await restoreHqSnapshot({
         snapshotDirectory: snapshot.directory,
         destination: join(root, 'recovery'),
       });
-      // restore inspects the snapshot again and finds it as capture reported it
-      expect(restored).toStrictEqual({ ...snapshot, stateRoot: join(root, 'recovery', 'state') });
-      expect((await readdir(join(root, 'recovery'))).sort()).toStrictEqual([
-        'recovered.json',
-        'recovery.jsonl',
-        'state',
-      ]);
-      expect((await lstat(restored.stateRoot)).mode & 0o777).toBe(0o700);
-      expect((await lstat(join(restored.stateRoot, 'action.key'))).mode & 0o777).toBe(0o600);
       const reopened = await createAgentHq({
         stateRoot: restored.stateRoot,
         allowedRoots: [workspaceRoot],
       });
       try {
-        const status = await reopened.request({ kind: 'status' });
-        expect(status).toMatchObject({
-          kind: 'status',
-          result: {
-            providers: [
-              { provider: 'codex', state: 'idle' },
-              { provider: 'claude', state: 'idle' },
-            ],
-          },
+        expect(
+          await reopened.request({
+            kind: 'threads',
+            providers: ['claude'],
+            workspaceRoots: [workspaceRoot],
+          }),
+        ).toMatchObject({ kind: 'threads', result: { data: [{ nativeId }] } });
+        const items = await reopened.request({
+          kind: 'items',
+          provider: 'claude',
+          workspaceRoot,
+          nativeId,
         });
-        const db = new DatabaseSync(reopened.storage.databasePath);
-        try {
-          expect(db.prepare('SELECT body FROM app_note').get()?.body).toBe('Committed in WAL');
-          expect(db.prepare('PRAGMA user_version').get()?.user_version).toBe(37);
-        } finally {
-          db.close();
-        }
+        expect(items.kind === 'items' && items.result.data.map((item) => item.text)).toStrictEqual([
+          'Kept in the transcript',
+        ]);
       } finally {
         await reopened.close();
       }
-    } finally {
-      host.close();
-    }
-  });
-});
-
-test('a snapshot leaves out the Claude history index and keeps host rowids; a restored runtime rebuilds the index from the transcripts', async () => {
-  await withClaudeRuntime(async ({ runtime, root, workspaceRoot, transcript, request }) => {
-    const nativeId = randomUUID();
-    const question = claudeRecord(workspaceRoot, nativeId, { text: 'Kept in the transcript' });
-    await writeFile(transcript(nativeId), `${JSON.stringify(question)}\n`);
-    expect(
-      await request({ kind: 'threads', providers: ['claude'], workspaceRoots: [workspaceRoot] }),
-    ).toMatchObject({
-      kind: 'threads',
-      result: { data: [{ nativeId }] },
-    });
-    // a host table without an integer key, whose rowids a plain VACUUM would renumber
-    const host = new DatabaseSync(runtime.storage.databasePath);
-    try {
-      host.exec('CREATE TABLE app_event (body TEXT NOT NULL) STRICT');
-      for (const body of ['first', 'second', 'third'])
-        host.prepare('INSERT INTO app_event (body) VALUES (?)').run(body);
-      host.prepare('DELETE FROM app_event WHERE body = ?').run('second');
-    } finally {
-      host.close();
-    }
-    const readState = (databasePath: string) => {
-      const database = new DatabaseSync(databasePath, { readOnly: true });
-      try {
-        return {
-          ...database
-            .prepare(
-              'SELECT (SELECT count(*) FROM agent_hq_claude_file) AS files, (SELECT count(*) FROM agent_hq_claude_entry) AS entries',
-            )
-            .get(),
-          events: database
-            .prepare('SELECT rowid, body FROM app_event ORDER BY rowid')
-            .all()
-            .map((row) => ({ ...row })),
-        };
-      } finally {
-        database.close();
-      }
-    };
-    const events = [
-      { rowid: 1, body: 'first' },
-      { rowid: 3, body: 'third' },
-    ];
-    expect(readState(runtime.storage.databasePath)).toStrictEqual({ files: 1, entries: 1, events });
-    const snapshot = await runtime.createSnapshot(join(root, 'snapshot'));
-    expect(readState(join(snapshot.directory, 'hq.sqlite'))).toStrictEqual({
-      files: 0,
-      entries: 0,
-      events,
-    });
-    expect((await readdir(snapshot.directory)).sort()).toStrictEqual([
-      'action.key',
-      'complete.json',
-      'hq.sqlite',
-      'manifest.jsonl',
-    ]);
-    const restored = await restoreHqSnapshot({
-      snapshotDirectory: snapshot.directory,
-      destination: join(root, 'recovery'),
-    });
-    const reopened = await createAgentHq({
-      stateRoot: restored.stateRoot,
-      allowedRoots: [workspaceRoot],
-    });
-    try {
-      expect(
-        await reopened.request({
-          kind: 'threads',
-          providers: ['claude'],
-          workspaceRoots: [workspaceRoot],
-        }),
-      ).toMatchObject({ kind: 'threads', result: { data: [{ nativeId }] } });
-      const items = await reopened.request({
-        kind: 'items',
-        provider: 'claude',
-        workspaceRoot,
-        nativeId,
+      expect(readState(join(restored.stateRoot, 'hq.sqlite'))).toStrictEqual({
+        files: 1,
+        entries: 1,
+        events,
       });
-      expect(items.kind === 'items' && items.result.data.map((item) => item.text)).toStrictEqual([
-        'Kept in the transcript',
-      ]);
-    } finally {
-      await reopened.close();
-    }
-    expect(readState(join(restored.stateRoot, 'hq.sqlite'))).toStrictEqual({
-      files: 1,
-      entries: 1,
-      events,
     });
-  });
-});
+  },
+);
 
 test('capture uses construction roots rather than a mutated public runtime object', async () => {
   await withClaudeRuntime(async ({ runtime, root, stateRoot }) => {
@@ -257,36 +271,41 @@ test('capture rejects an action key changed after startup and never publishes a 
   });
 });
 
-test('startup rejects a different valid-length action key before changing the database', async () => {
-  await withClaudeRuntime(async ({ runtime, root, stateRoot, workspaceRoot }) => {
-    await runtime.close();
-    const filename = join(stateRoot, 'action.key'),
-      original = await readFile(filename);
-    const databaseHash = hashValue(await readFile(join(stateRoot, 'hq.sqlite')));
-    let unexpected: Awaited<ReturnType<typeof createAgentHq>> | undefined;
-    try {
-      await writeFile(filename, Buffer.alloc(32), { mode: 0o600 });
-      const opening = (async () => {
-        unexpected = await createAgentHq({ stateRoot, allowedRoots: [workspaceRoot] });
-        return unexpected;
-      })();
-      await expectToRejectCode(opening, 'JG_AGENT_HQ_ACTION_KEY_UNAVAILABLE');
-      expect(hashValue(await readFile(join(stateRoot, 'hq.sqlite')))).toBe(databaseHash);
-      expect((await inspectLock('runtime', stateLocks(stateRoot))).state).toBe('free');
-    } finally {
-      await unexpected?.close();
-      await writeFile(filename, original, { mode: 0o600 });
-    }
-    const reopened = await createAgentHq({ stateRoot, allowedRoots: [workspaceRoot] });
-    try {
-      expect((await reopened.createSnapshot(join(root, 'snapshot'))).header.sourceStateRoot).toBe(
-        stateRoot,
-      );
-    } finally {
-      await reopened.close();
-    }
-  });
-});
+// the wrong-key rejection and successful reopen start fresh workers after shutdown
+test(
+  'startup rejects a different valid-length action key before changing the database',
+  { timeout: 15_000 },
+  async () => {
+    await withClaudeRuntime(async ({ runtime, root, stateRoot, workspaceRoot }) => {
+      await runtime.close();
+      const filename = join(stateRoot, 'action.key'),
+        original = await readFile(filename);
+      const databaseHash = hashValue(await readFile(join(stateRoot, 'hq.sqlite')));
+      let unexpected: Awaited<ReturnType<typeof createAgentHq>> | undefined;
+      try {
+        await writeFile(filename, Buffer.alloc(32), { mode: 0o600 });
+        const opening = (async () => {
+          unexpected = await createAgentHq({ stateRoot, allowedRoots: [workspaceRoot] });
+          return unexpected;
+        })();
+        await expectToRejectCode(opening, 'JG_AGENT_HQ_ACTION_KEY_UNAVAILABLE');
+        expect(hashValue(await readFile(join(stateRoot, 'hq.sqlite')))).toBe(databaseHash);
+        expect((await inspectLock('runtime', stateLocks(stateRoot))).state).toBe('free');
+      } finally {
+        await unexpected?.close();
+        await writeFile(filename, original, { mode: 0o600 });
+      }
+      const reopened = await createAgentHq({ stateRoot, allowedRoots: [workspaceRoot] });
+      try {
+        expect((await reopened.createSnapshot(join(root, 'snapshot'))).header.sourceStateRoot).toBe(
+          stateRoot,
+        );
+      } finally {
+        await reopened.close();
+      }
+    });
+  },
+);
 
 test('host maintenance excludes capture, while capture proceeds through a native turn that completes meanwhile', async () => {
   await withClaudeRuntime(async ({ runtime, root, workspaceRoot }) => {
